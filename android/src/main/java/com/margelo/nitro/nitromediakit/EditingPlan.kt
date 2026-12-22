@@ -163,9 +163,12 @@ internal object EditingValidation {
       cues(it, duration)
     }
     require(
-      options.copyPolicy != CopyPolicy.REQUIRE_COPY || options.trim == null || options.trimMode == TrimMode.KEYFRAME,
+      options.copyPolicy != CopyPolicy.REQUIRE_COPY ||
+        options.trim == null ||
+        options.trimMode == TrimMode.KEYFRAME ||
+        options.trimMode == TrimMode.EXACT_COPY,
     ) {
-      "Stream-copy trimming requires keyframe mode."
+      "Stream-copy trimming requires keyframe or exact-copy mode."
     }
   }
 

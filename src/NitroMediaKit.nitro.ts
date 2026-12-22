@@ -86,7 +86,11 @@ export type ProcessingLimits = {
 
 export type ExportVideoOptions = {
   trim?: VideoSegment;
-  /** Keyframe mode expands the range to complete GOPs and reports the actual range. */
+  /**
+   * Accurate (default) re-encodes. Keyframe expands the range to complete GOPs and reports the actual range.
+   * Exact-copy keeps the requested range without encoding: frames before the cut stay in the file, hidden by
+   * an MP4 edit list that the player must support. It encodes when other edits need encoding.
+   */
   trimMode?: TrimMode;
   copyPolicy?: CopyPolicy;
   geometry?: VideoGeometry;
@@ -244,7 +248,7 @@ export interface NitroMediaKit extends HybridObject<{
   deleteGeneratedFile(uri: string): Promise<boolean>;
 }
 
-export type TrimMode = 'accurate' | 'keyframe';
+export type TrimMode = 'accurate' | 'keyframe' | 'exact-copy';
 export type CopyPolicy = 'auto' | 'require-copy' | 'encode';
 export type JobState =
   'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -381,6 +385,7 @@ export type ThumbnailBatchResult = {
 export type ExtractAudioOptions = {
   trackIndex?: number;
   trim?: VideoSegment;
+  /** Omit to copy AAC sources unchanged; other formats encode at up to 192 kbps. */
   bitrateKbps?: number;
 };
 export type AudioExportResult = {

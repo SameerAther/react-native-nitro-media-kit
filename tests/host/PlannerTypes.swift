@@ -62,7 +62,7 @@ struct MediaInfoResult {
   var diagnostics: ExportDiagnostics? = nil
 }
 
-enum TrimMode { case accurate, keyframe }
+enum TrimMode { case accurate, keyframe, exactCopy }
 enum CopyPolicy { case auto, requireCopy, encode }
 enum GeometryFit { case contain, cover }
 enum OverlayKind { case image, text }

@@ -92,7 +92,7 @@ extension NitroMediaKit {
         options.targetLufs ?? -16, min: -36, max: -5, name: "targetLufs")
       let ceiling = try ExportPlanner.finite(
         options.maxTruePeakDbtp ?? -1, min: -12, max: 0, name: "maxTruePeakDbtp")
-      let bitrate = try ExportPlanner.finite(
+      let requestedKbps = try ExportPlanner.finite(
         options.bitrateKbps ?? 192, min: 32, max: 512, name: "bitrateKbps")
       let path = try await job.resolve(uri)
       let before = try await measureAudio(
@@ -102,13 +102,16 @@ extension NitroMediaKit {
       guard before.durationMs >= 400 else {
         throw MediaJob.error("Loudness normalization requires at least 400ms of audio.")
       }
+      let rate = AudioEncoding.sampleRate(before.sampleRate)
+      let bitrate = AudioEncoding.bitrateKbps(
+        requestedKbps, sampleRate: rate, channels: Int(before.channels))
       let desired = before.integratedLufs.map { target - $0 } ?? 0
       var gain = min(desired, before.truePeakDbtp.map { ceiling - $0 } ?? desired)
       var result: (URL, LoudnessAnalysis)?
       for _ in 0..<3 {
         let file = try await withMediaEncoder {
           try await self.writeNormalizedAudio(
-            path: path, job: job, options: options, rate: before.sampleRate,
+            path: path, job: job, options: options, rate: rate,
             channels: Int(before.channels), gain: pow(10, gain / 20), bitrate: Int(bitrate))
         }
         let after = try await measureAudio(

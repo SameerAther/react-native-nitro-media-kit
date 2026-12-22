@@ -115,7 +115,6 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
   struct DetectedImageInfo {
     let width: Int
     let height: Int
-    let hasAlpha: Bool
     let sizeBytes: Double
     let extensionName: String?
     let sourceMetadata: [CFString: Any]?
@@ -124,8 +123,9 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
   typealias DetectedVideoInfo = VideoSource
 
   struct ImageCompressionPlan {
+    /// `auto` is resolved from the decoded pixels.
     let format: CompressImageFormat
-    let quality: Double?
+    let jpegQuality: Double
     let maxLongEdge: Double
   }
 
@@ -151,8 +151,11 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
 
   public func getMediaInfo(inputUri: String) -> Promise<MediaInfoResult> {
     run(.getmediainfo, input: inputUri) {
-      let path = try await self.getLocalFilePath(inputUri)
-      let (type, media, _) = try await self.probeMedia(path: path)
+      let (type, media, _) = try await self.reading(inputUri) { input in
+        input.isRemote
+          ? try await self.probePlayable(input)
+          : try await self.probeMedia(path: input.asset.url.path)
+      }
       return self.makeResult(
         ok: true, operation: .getmediainfo, type: type, inputUri: inputUri, media: media)
     }
@@ -224,14 +227,10 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
     let rawHeight = heightNumber.intValue
     let displayWidth = swapsDimensions ? rawHeight : rawWidth
     let displayHeight = swapsDimensions ? rawWidth : rawHeight
-    let cgImage = CGImageSourceCreateImageAtIndex(
-      source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
-    let hasAlpha = cgImage.map { self.alphaInfoHasAlpha($0.alphaInfo) } ?? false
 
     return DetectedImageInfo(
       width: displayWidth,
       height: displayHeight,
-      hasAlpha: hasAlpha,
       sizeBytes: self.fileSizeBytes(atPath: path) ?? 0,
       extensionName: CGImageSourceGetType(source).flatMap {
         UTType($0 as String)?.preferredFilenameExtension
@@ -241,8 +240,20 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
   }
 
   func detectVideoInfo(atPath path: String) async throws -> DetectedVideoInfo {
-    let url = URL(fileURLWithPath: path)
-    let asset = AVURLAsset(url: url)
+    try await detectVideoInfo(.local(path: path))
+  }
+
+  /// Reads remote media in byte ranges, downloading it only when the server or container needs that.
+  func reading<T>(_ source: String, _ body: (MediaInput) async throws -> T) async throws -> T {
+    let control = try currentControl()
+    if let remote = try await RemoteMedia.open(source, control: control) {
+      do { return try await body(remote) } catch { try control.check() }
+    }
+    return try await body(.local(path: try await getLocalFilePath(source)))
+  }
+
+  func detectVideoInfo(_ input: MediaInput) async throws -> DetectedVideoInfo {
+    let asset = input.asset
     let control = MediaJob.current?.control
     let hook = control?.onCancel { asset.cancelLoading() }
     defer { if let hook { control?.removeHook(hook) } }
@@ -308,9 +319,9 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       height: height,
       fps: try await self.resolveFps(for: videoTrack) ?? 0,
       durationMs: duration.seconds * 1000.0,
-      sizeBytes: self.fileSizeBytes(atPath: path) ?? 0,
+      sizeBytes: input.sizeBytes,
       audioTracks: audioTracks.count,
-      extensionName: url.pathExtension.isEmpty ? nil : url.pathExtension.lowercased(),
+      extensionName: input.format.isEmpty ? nil : input.format,
       mime: mime, hdr: hdr, bitDepth: depth ?? (hdr ? 10 : 8),
       bitrateKbps: rate > 0 ? Double(rate) / 1000 : nil,
       audioChannels: Int(stream?.mChannelsPerFrame ?? 0), audioSampleRate: stream?.mSampleRate ?? 0,
@@ -336,7 +347,11 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
           code: "IMAGE_SIZE_LIMIT",
           message: "Image dimensions were reduced to fit the memory budget."))
     }
-    if plan.format == .png, options.image?.quality != nil {
+    let resized = try downsampleImage(path: localPath, maxLongEdge: plan.maxLongEdge)
+    let targetSize = resized.size
+    let format: CompressImageFormat =
+      plan.format == .auto ? (hasTransparentPixels(resized) ? .png : .jpeg) : plan.format
+    if format == .png, options.image?.quality != nil {
       warnings.append(
         warning(
           code: "IMAGE_QUALITY_IGNORED", message: "`image.quality` is ignored for PNG output."))
@@ -348,14 +363,11 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
           message: "Input image is already small; compression savings may be limited."))
     }
 
-    let resized = try downsampleImage(path: localPath, maxLongEdge: plan.maxLongEdge)
-    let targetSize = resized.size
-
     guard
       let encodedData = encodeImage(
         image: resized,
-        format: plan.format,
-        quality: plan.quality ?? 0.8,
+        format: format,
+        quality: plan.jpegQuality,
         preserveMetadata: options.preserveMetadata,
         sourceMetadata: imageInfo.sourceMetadata
       )
@@ -363,7 +375,7 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       throw unsupportedMediaError("Failed to encode compressed image.")
     }
 
-    let outputExt = plan.format == .png ? "png" : "jpg"
+    let outputExt = format == .png ? "png" : "jpg"
     let outputURL = try outputURL(extension: outputExt)
     try encodedData.write(to: outputURL, options: .atomic)
 
@@ -432,16 +444,6 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
     finalLongEdge = try boundedImageEdge(
       width: Double(info.width), height: Double(info.height), requested: finalLongEdge,
       explicit: options.image?.maxLongEdge != nil)
-    let selectedFormat: CompressImageFormat
-    switch options.image?.format ?? .auto {
-    case .auto:
-      selectedFormat = info.hasAlpha ? .png : .jpeg
-    case .jpeg:
-      selectedFormat = .jpeg
-    case .png:
-      selectedFormat = .png
-    }
-
     if let quality = options.image?.quality {
       try requireFinite(quality, field: "image.quality")
       guard quality >= 0, quality <= 1 else {
@@ -471,8 +473,8 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
     }
 
     return ImageCompressionPlan(
-      format: selectedFormat,
-      quality: selectedFormat == .jpeg ? (options.image?.quality ?? presetQuality) : nil,
+      format: options.image?.format ?? .auto,
+      jpegQuality: options.image?.quality ?? presetQuality,
       maxLongEdge: finalLongEdge
     )
   }
@@ -578,15 +580,27 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
     guard expectedAudio == 0 || actual.audioTracks > 0 else {
       throw validationError("Export unexpectedly lost the primary audio track.")
     }
+    var warnings: [MediaInfoWarning] = []
     if actual.audioTracks > 0 {
       let expectedChannels = plan.audio == .stereo ? 2 : info.audioChannels
       let selectedFormats =
         try await composition.loadTracks(withMediaType: .audio).first?.load(.formatDescriptions)
         ?? []
+      let selectedStream = selectedFormats.first.flatMap {
+        CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee
+      }
       let selectedChannels =
-        selectedFormats.first.flatMap {
-          CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mChannelsPerFrame
-        }.map(Int.init) ?? expectedChannels
+        selectedStream.map { Int($0.mChannelsPerFrame) } ?? expectedChannels
+      if let requested = options.video?.audioBitrateKbps, let selectedStream {
+        let used = AudioEncoding.bitrateKbps(
+          requested, sampleRate: selectedStream.mSampleRate, channels: actual.audioChannels)
+        if used != requested {
+          warnings.append(
+            warning(
+              code: "AUDIO_BITRATE_ADJUSTED",
+              message: "AAC does not support the requested bitrate here; used \(Int(used)) kbps."))
+        }
+      }
       guard
         expectedChannels == 0
           || actual.audioChannels == (plan.audio == .stereo ? 2 : selectedChannels)
@@ -599,7 +613,6 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       throw validationError(
         "Export reduced the source bit depth; choose SDR conversion explicitly.")
     }
-    var warnings: [MediaInfoWarning] = []
     if let edit = options.audioEdit, edit.musicUri != nil,
       (edit.volume ?? 1) + (edit.musicVolume ?? 1) > 1
     {
@@ -676,24 +689,15 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       throw unsupportedMediaError(
         "Re-encoding this bit depth is unsupported; choose SDR conversion explicitly.")
     }
-    let color: [String: Any] = [
-      AVVideoColorPrimariesKey: preserveColor
-        ? (source.colorPrimaries
-          ?? (keepHDR ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2))
-        : AVVideoColorPrimaries_ITU_R_709_2,
-      AVVideoTransferFunctionKey: preserveColor
-        ? (source.colorTransfer
-          ?? (keepHDR
-            ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2))
-        : AVVideoTransferFunction_ITU_R_709_2,
-      AVVideoYCbCrMatrixKey: preserveColor
-        ? (source.colorMatrix
-          ?? (keepHDR ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2))
-        : AVVideoYCbCrMatrix_ITU_R_709_2,
-    ]
+    let sourceColor = VideoColor.of(source)
+    let outputColor = preserveColor ? sourceColor : .bt709
+    let color = outputColor.settings
+    var prepareVideo: ((CMSampleBuffer) throws -> CMSampleBuffer?)?
     if plan.canCopy {
       videoOutput = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
       settings = nil
+      guard let format = descriptions.first else { throw validationError("No video format.") }
+      prepareVideo = { try StreamCopy.rebased($0, format: format) }
     } else {
       let target = CGSize(width: plan.width, height: plan.height)
       let overlay =
@@ -701,45 +705,66 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       let geometry = try GeometryPlan.make(
         width: source.width, height: source.height, options: options.geometry)
       let context = Self.imageContext
-      let filters: AVMutableVideoComposition
-      if let videoComposition {
-        filters = videoComposition
-      } else {
-        filters = AVMutableVideoComposition(asset: asset) { request in
-          do {
-            try control.check()
-            let canvas = CGRect(origin: .zero, size: target)
-            let spatial = Self.spatial(request.sourceImage, geometry: geometry, target: target)
-            let background = spatial.composited(over: CIImage(color: .black).cropped(to: canvas))
-            let frame =
-              try overlay?.composite(
-                over: background, timeMs: request.compositionTime.seconds * 1000) ?? background
-            request.finish(with: frame.cropped(to: canvas), context: context)
-          } catch { request.finish(with: error) }
+      let draw: FrameRenderer.Draw = { image, time in
+        try control.check()
+        let canvas = CGRect(origin: .zero, size: target)
+        let spatial = Self.spatial(image, geometry: geometry, target: target)
+        let background = spatial.composited(over: CIImage(color: .black).cropped(to: canvas))
+        let frame =
+          try overlay?.composite(over: background, timeMs: time.seconds * 1000) ?? background
+        return frame.cropped(to: canvas)
+      }
+      let route =
+        videoComposition == nil
+        ? try await FrameRoute.choose(track: track, source: source, plan: plan, options: options)
+        : .composed
+      switch route {
+      case .direct:
+        videoOutput = AVAssetReaderTrackOutput(
+          track: track, outputSettings: FrameRenderer.decodedSettings)
+      case .rendered:
+        videoOutput = AVAssetReaderTrackOutput(
+          track: track, outputSettings: FrameRenderer.decodedSettings)
+        let renderer = try FrameRenderer(
+          context: context, transform: try await track.load(.preferredTransform),
+          naturalSize: try await track.load(.naturalSize), width: plan.width, height: plan.height,
+          input: sourceColor, output: outputColor, draw: draw)
+        prepareVideo = renderer.render
+      case .composed:
+        let filters: AVMutableVideoComposition
+        if let videoComposition {
+          filters = videoComposition
+        } else {
+          filters = AVMutableVideoComposition(asset: asset) { request in
+            do {
+              request.finish(
+                with: try draw(request.sourceImage, request.compositionTime), context: context)
+            } catch { request.finish(with: error) }
+          }
         }
+        filters.renderSize = target
+        filters.sourceTrackIDForFrameTiming =
+          (videoComposition != nil || plan.timing == .constant)
+          ? kCMPersistentTrackID_Invalid : track.trackID
+        filters.frameDuration = CMTime(seconds: 1 / max(1, plan.fps), preferredTimescale: 600_000)
+        filters.colorPrimaries = outputColor.primaries
+        filters.colorTransferFunction = outputColor.transfer
+        filters.colorYCbCrMatrix = outputColor.matrix
+        if keepHDR {
+          if #available(iOS 17, *) { filters.perFrameHDRDisplayMetadataPolicy = .generate }
+        }
+        let composed = AVAssetReaderVideoCompositionOutput(
+          videoTracks: try await asset.loadTracks(withMediaType: .video),
+          videoSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: keepHighDepth
+              ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+              : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            AVVideoColorPropertiesKey: color,
+          ])
+        composed.videoComposition = filters
+        videoOutput = composed
       }
-      filters.renderSize = target
-      filters.sourceTrackIDForFrameTiming =
-        (videoComposition != nil || plan.timing == .constant)
-        ? kCMPersistentTrackID_Invalid : track.trackID
-      filters.frameDuration = CMTime(seconds: 1 / max(1, plan.fps), preferredTimescale: 600_000)
-      filters.colorPrimaries = color[AVVideoColorPrimariesKey] as? String
-      filters.colorTransferFunction = color[AVVideoTransferFunctionKey] as? String
-      filters.colorYCbCrMatrix = color[AVVideoYCbCrMatrixKey] as? String
-      if keepHDR {
-        if #available(iOS 17, *) { filters.perFrameHDRDisplayMetadataPolicy = .generate }
-      }
-      let composed = AVAssetReaderVideoCompositionOutput(
-        videoTracks: try await asset.loadTracks(withMediaType: .video),
-        videoSettings: [
-          kCVPixelBufferPixelFormatTypeKey as String: keepHighDepth
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-          AVVideoColorPropertiesKey: color,
-        ])
-      composed.videoComposition = filters
-      composed.alwaysCopiesSampleData = false
-      videoOutput = composed
+      videoOutput.alwaysCopiesSampleData = false
       var compression: [String: Any] = [
         AVVideoAverageBitRateKey: plan.bitrateKbps * 1000,
         AVVideoExpectedSourceFrameRateKey: plan.fps, AVVideoMaxKeyFrameIntervalDurationKey: 2,
@@ -758,6 +783,7 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       settings = [
         AVVideoCodecKey: plan.mime == "video/hevc" ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
         AVVideoWidthKey: plan.width, AVVideoHeightKey: plan.height,
+        AVVideoScalingModeKey: AVVideoScalingModeResize,
         AVVideoColorPropertiesKey: color, AVVideoCompressionPropertiesKey: compression,
       ]
       guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
@@ -796,7 +822,9 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
           kAudioFormatAC3, kAudioFormatEnhancedAC3,
         ].contains(formatID)
       let channels = plan.audio == .stereo ? 2 : max(1, Int(stream?.mChannelsPerFrame ?? 2))
-      let rate = stream?.mSampleRate ?? 48_000
+      let rate = AudioEncoding.sampleRate(stream?.mSampleRate ?? 48_000)
+      let audioKbps = AudioEncoding.bitrateKbps(
+        Double(plan.audioBitrateKbps), sampleRate: rate, channels: channels)
       var readSettings: [String: Any]? =
         copiedAudio
         ? nil
@@ -811,7 +839,7 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
         : [
           AVFormatIDKey: kAudioFormatMPEG4AAC,
           AVSampleRateKey: rate, AVNumberOfChannelsKey: channels,
-          AVEncoderBitRateKey: plan.audioBitrateKbps * 1000,
+          AVEncoderBitRateKey: Int(audioKbps) * 1000,
         ]
       if !copiedAudio && channels > 2 {
         var layoutSize = 0
@@ -855,7 +883,8 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
     writer.startSession(atSourceTime: .zero)
     try await transferSamples(
       reader: reader, writer: writer, pairs: pairs, duration: plan.durationMs / 1000,
-      maxFps: plan.timing == .cap ? plan.fps : nil)
+      maxFps: plan.timing == .cap ? plan.fps : nil, prepareVideo: prepareVideo,
+      endTime: plan.canCopy ? duration : nil)
     completed = true
     return (plan.canCopy, copiedAudio)
   }
@@ -896,12 +925,29 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
     return image.transformed(by: CGAffineTransform(translationX: x, y: y))
   }
 
-  func alphaInfoHasAlpha(_ alphaInfo: CGImageAlphaInfo) -> Bool {
-    switch alphaInfo {
-    case .first, .last, .premultipliedFirst, .premultipliedLast:
-      return true
-    default:
-      return false
+  /// Many opaque images carry an alpha channel, so its presence alone says nothing about content.
+  func hasTransparentPixels(_ image: UIImage) -> Bool {
+    guard let cgImage = image.cgImage else { return true }
+    switch cgImage.alphaInfo {
+    case .none, .noneSkipFirst, .noneSkipLast: return false
+    default: break
+    }
+    let width = cgImage.width, height = cgImage.height
+    var alpha = [UInt8](repeating: 0, count: width * height)
+    return alpha.withUnsafeMutableBytes { bytes in
+      guard
+        let context = CGContext(
+          data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+          bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+          bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)
+      else { return true }
+      context.setBlendMode(.copy)
+      context.interpolationQuality = .none
+      context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+      let opaque = [UInt8](repeating: .max, count: width)
+      return (0..<height).contains {
+        memcmp(bytes.baseAddress! + $0 * width, opaque, width) != 0
+      }
     }
   }
 
@@ -1121,10 +1167,16 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
   }
 
   func videoMedia(_ info: VideoSource, path: String) -> MediaInfoMedia? {
+    videoMedia(
+      info, sizeBytes: fileSizeBytes(atPath: path),
+      format: URL(fileURLWithPath: path).pathExtension)
+  }
+
+  func videoMedia(_ info: VideoSource, sizeBytes: Double?, format: String) -> MediaInfoMedia? {
     buildMediaInfo(
       durationMs: info.durationMs, width: info.width, height: info.height,
       fps: info.fps > 0 ? info.fps : nil,
-      format: URL(fileURLWithPath: path).pathExtension, sizeBytes: fileSizeBytes(atPath: path),
+      format: format, sizeBytes: sizeBytes,
       audioTracks: Double(info.audioTracks), videoTracks: 1,
       codec: info.mime, hdr: info.hdr, bitDepth: Double(info.bitDepth),
       bitrateKbps: info.bitrateKbps,
@@ -1221,6 +1273,7 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       var cursor = CMTime.zero
       var instructions: [AVMutableVideoCompositionInstruction] = []
       var hdrSource: VideoSource?
+      var clips: [AVAsset] = []
       for (path, info) in zip(paths, infos) {
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         if info.hdr && hdrSource == nil { hdrSource = info }
@@ -1228,6 +1281,7 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
         guard let sourceVideo = try await asset.loadTracks(withMediaType: .video).first else {
           throw self.unsupportedMediaError("No video track.")
         }
+        clips.append(asset)
         let range = CMTimeRange(start: .zero, duration: duration)
         let videoRange = CMTimeRangeGetIntersection(
           try await sourceVideo.load(.timeRange), otherRange: range)
@@ -1286,7 +1340,6 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
         videoComposition.colorYCbCrMatrix = hdrSource.colorMatrix ?? AVVideoYCbCrMatrix_ITU_R_2020
         if #available(iOS 17, *) { videoComposition.perFrameHDRDisplayMetadataPolicy = .generate }
       }
-      let output = try self.outputURL(extension: "mp4")
       let color = hdrSource ?? firstInfo
       let source = VideoSource(
         width: renderSize.width, height: renderSize.height, fps: infos.map(\.fps).max() ?? 30,
@@ -1301,13 +1354,37 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       let options = ExportVideoOptions(
         trim: nil, watermark: nil, watermarkOptions: nil, preset: .preserve, video: nil,
         audio: .preserve, preserveMetadata: false, limits: nil)
-      let plan = try ExportPlanner.plan(source, options: options, forceEncode: true)
-      let copied = try await withMediaEncoder {
-        try await self.encodeVideo(
-          asset: composition, output: output, source: source, plan: plan, options: options,
-          metadata: [], videoComposition: videoComposition)
+      let control = try self.currentControl()
+      func join(_ plan: VideoPlan) async throws -> (URL, VideoSource, (Bool, Bool)) {
+        let output = try self.outputURL(extension: "mp4")
+        let copied = try await withMediaEncoder {
+          try await self.encodeVideo(
+            asset: composition, output: output, source: source, plan: plan, options: options,
+            metadata: [], videoComposition: plan.canCopy ? nil : videoComposition)
+        }
+        let actual = try await self.detectVideoInfo(atPath: output.path)
+        guard !plan.canCopy || (actual.durationMs - source.durationMs).magnitude < 500 else {
+          throw self.validationError("Joined clips have an unexpected duration.")
+        }
+        return (output, actual, copied)
       }
-      let actual = try await self.detectVideoInfo(atPath: output.path)
+      var plan = try ExportPlanner.plan(
+        source, options: options, forceEncode: !(try await StreamCopy.canJoin(clips)))
+      let joined: (URL, VideoSource, (Bool, Bool))
+      if plan.canCopy {
+        video.preferredTransform =
+          try await clips[0].loadTracks(withMediaType: .video)[0].load(.preferredTransform)
+        do { joined = try await join(plan) } catch {
+          // Unusual timestamps can still defeat a copy; encoding handles them.
+          try control.check()
+          video.preferredTransform = .identity
+          plan = try ExportPlanner.plan(source, options: options, forceEncode: true)
+          joined = try await join(plan)
+        }
+      } else {
+        joined = try await join(plan)
+      }
+      let (output, actual, copied) = joined
       guard hdrSource == nil || actual.hdr else {
         throw self.validationError("Encoder could not preserve merged HDR output.")
       }
@@ -1317,7 +1394,6 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       guard audioSource == nil || actual.audioChannels == audioSource?.audioChannels else {
         throw self.validationError("Encoder changed the merged audio channel layout.")
       }
-      let control = try self.currentControl()
       return self.makeResult(
         ok: true, operation: .mergevideos, type: .video, inputUri: videos.first,
         outputUri: output.path, media: self.videoMedia(actual, path: output.path),
@@ -1325,10 +1401,11 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
           elapsedMs: control.elapsedMs,
           outputSizeBytes: self.fileSizeBytes(atPath: output.path) ?? 0,
           peakProcessMemoryBytes: control.peakMemoryBytes,
-          videoPath: .encoded,
+          videoPath: copied.0 ? .copied : .encoded,
           audioPath: actual.audioTracks == 0 ? .absent : copied.1 ? .copied : .encoded,
           codec: actual.mime,
-          estimatedSizeBytes: plan.estimatedSizeBytes, frameCount: Double(control.frameCount)))
+          estimatedSizeBytes: plan.estimatedSizeBytes,
+          frameCount: copied.0 ? nil : Double(control.frameCount)))
     }
   }
 
@@ -1404,8 +1481,9 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       guard timeMs.isFinite, timeMs >= 0, edge.isFinite, edge >= 1, edge <= 8192,
         quality.isFinite, (0...1).contains(quality)
       else { throw self.validationError("Invalid thumbnail time, dimensions or quality.") }
-      let path = try await self.getLocalFilePath(video)
-      let info = try await self.detectVideoInfo(atPath: path)
+      let (media, info) = try await self.reading(video) {
+        ($0, try await self.detectVideoInfo($0))
+      }
       guard timeMs < info.durationMs else {
         throw self.validationError("timeMs must be less than video duration.")
       }
@@ -1415,26 +1493,35 @@ final class NitroMediaKit: HybridNitroMediaKitSpec, @unchecked Sendable {
       let boundedEdge = try self.boundedImageEdge(
         width: info.width, height: info.height, requested: min(edge, max(info.width, info.height)),
         explicit: options?.maxLongEdge != nil)
-      let generator = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: path)))
-      generator.appliesPreferredTrackTransform = true
-      generator.maximumSize = CGSize(width: boundedEdge, height: boundedEdge)
-      if (options?.precision ?? .precise) == .precise {
-        generator.requestedTimeToleranceBefore = .zero;
-        generator.requestedTimeToleranceAfter = .zero
-      }
-      let hook = control.onCancel { generator.cancelAllCGImageGeneration() }
-      defer { control.removeHook(hook) }
       let time = CMTime(seconds: timeMs / 1000, preferredTimescale: 1_000_000)
-      let extracted: (CGImage, CMTime) = try await withCheckedThrowingContinuation { continuation in
-        generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) {
-          _, image, actualTime, result, error in
-          if result == .succeeded, let image {
-            continuation.resume(returning: (image, actualTime))
-          } else {
-            continuation.resume(
-              throwing: error ?? self.validationError("Cannot extract thumbnail."))
+      func capture(_ asset: AVAsset) async throws -> (CGImage, CMTime) {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: boundedEdge, height: boundedEdge)
+        if (options?.precision ?? .precise) == .precise {
+          generator.requestedTimeToleranceBefore = .zero;
+          generator.requestedTimeToleranceAfter = .zero
+        }
+        let hook = control.onCancel { generator.cancelAllCGImageGeneration() }
+        defer { control.removeHook(hook) }
+        return try await withCheckedThrowingContinuation { continuation in
+          generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) {
+            _, image, actualTime, result, error in
+            if result == .succeeded, let image {
+              continuation.resume(returning: (image, actualTime))
+            } else {
+              continuation.resume(
+                throwing: error ?? self.validationError("Cannot extract thumbnail."))
+            }
           }
         }
+      }
+      let extracted: (CGImage, CMTime)
+      do { extracted = try await capture(media.asset) } catch {
+        try control.check()
+        guard media.isRemote else { throw error }
+        let path = try await self.getLocalFilePath(video)
+        extracted = try await capture(AVURLAsset(url: URL(fileURLWithPath: path)))
       }
       try control.check()
       let (image, actualTime) = extracted

@@ -15,12 +15,14 @@ import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /** Gain/fades operate on interleaved PCM in output time, with saturation instead of integer wraparound. */
 internal class EnvelopeAudioProcessor(
@@ -142,13 +144,9 @@ internal object AudioEngine {
       media.setClippingConfiguration(
         MediaItem.ClippingConfiguration
           .Builder()
-          .setStartPositionUs((it.startMs * 1000).toLong())
-          .setEndPositionUs(
-            (
-              it.endMs *
-                1000
-            ).toLong(),
-          ).build(),
+          .setStartPositionUs((it.startMs * 1000).roundToLong())
+          .setEndPositionUs((it.endMs * 1000).roundToLong())
+          .build(),
       )
     }
     return EditedMediaItem
@@ -300,10 +298,12 @@ internal object AudioEngine {
       )
     }
 
-  fun probe(file: File): Pair<Double, MediaFormat> {
+  fun probe(file: File): Pair<Double, MediaFormat> = probe(MediaInput.local(file))
+
+  fun probe(input: MediaInput): Pair<Double, MediaFormat> {
     val e = MediaExtractor()
     try {
-      e.setDataSource(file.path)
+      input.attach(e)
       val f =
         (0 until e.trackCount)
           .map {
@@ -315,6 +315,25 @@ internal object AudioEngine {
       return (if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) / 1000.0 else 0.0) to f
     } finally {
       e.release()
+    }
+  }
+
+  /** AAC that starts with the file. Leading silence has no compressed form, so those tracks are encoded. */
+  private fun isCopyable(file: File): Boolean {
+    val extractor = MediaExtractor()
+    try {
+      extractor.setDataSource(file.path)
+      val index =
+        (0 until extractor.trackCount).firstOrNull {
+          extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+        } ?: return false
+      if (extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME) != MediaFormat.MIMETYPE_AUDIO_AAC) {
+        return false
+      }
+      extractor.selectTrack(index)
+      return extractor.sampleTime <= 50_000
+    } finally {
+      extractor.release()
     }
   }
 
@@ -348,19 +367,34 @@ internal object AudioEngine {
     }
     val kbps = options.bitrateKbps ?: 192.0
     ExportPlanner.finite(kbps, 32.0, 512.0, "bitrateKbps")
-    val output = job.output("m4a")
-    val composition =
-      Composition
-        .Builder(
-          EditedMediaItemSequence.withAudioFrom(listOf(item(selected, options.trim))),
-        ).build()
-    kit.transform(
-      emptyList(),
-      output,
-      audioKbps = kbps.toInt(),
-      control = job.control,
-      compositionOverride = composition,
-    )
+
+    // Media3 copies the packets when no encoder setting is requested.
+    suspend fun export(audioKbps: Int?): File {
+      val output = job.output("m4a")
+      kit.transform(
+        emptyList(),
+        output,
+        audioKbps = audioKbps,
+        control = job.control,
+        compositionOverride =
+          Composition
+            .Builder(EditedMediaItemSequence.withAudioFrom(listOf(item(selected, options.trim))))
+            .build(),
+      )
+      return output
+    }
+    val output =
+      if (options.bitrateKbps == null && isCopyable(selected)) {
+        try {
+          export(null)
+        } catch (_: ExportException) {
+          // Damaged or unusual packets can still be decoded and encoded.
+          job.control.check()
+          export(kbps.toInt())
+        }
+      } else {
+        export(kbps.toInt())
+      }
     val (actual, format) = probe(output)
     val bytes = output.length().toDouble()
     val mapping = job.commitPaths(listOf(output.path))

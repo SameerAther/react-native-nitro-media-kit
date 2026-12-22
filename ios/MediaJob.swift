@@ -206,6 +206,8 @@ private final class SampleTransfer: @unchecked Sendable {
   let duration: Double
   let maxFps: Double?
   let audioGain: Double?
+  let prepareVideo: ((CMSampleBuffer) throws -> CMSampleBuffer?)?
+  let endTime: CMTime?
   private var audioScratch: [Float] = []
   private var firstVideoTime: Double?
   private var nextVideoIndex = 0.0
@@ -218,10 +220,13 @@ private final class SampleTransfer: @unchecked Sendable {
   init(
     reader: AVAssetReader, writer: AVAssetWriter,
     pairs: [(AVAssetReaderOutput, AVAssetWriterInput)], control: PipelineControl, duration: Double,
-    maxFps: Double?, audioGain: Double?, continuation: CheckedContinuation<Void, Error>
+    maxFps: Double?, audioGain: Double?,
+    prepareVideo: ((CMSampleBuffer) throws -> CMSampleBuffer?)?, endTime: CMTime?,
+    continuation: CheckedContinuation<Void, Error>
   ) {
     self.reader = reader; self.writer = writer; self.pairs = pairs; self.control = control;
     self.duration = duration; self.maxFps = maxFps; self.audioGain = audioGain
+    self.prepareVideo = prepareVideo; self.endTime = endTime
     self.continuation = continuation; remaining = pairs.count
   }
   func start() { queue.async { self.begin() } }
@@ -245,7 +250,7 @@ private final class SampleTransfer: @unchecked Sendable {
           while input.isReadyForMoreMediaData && !self.completed {
             try self.control.check()
             guard
-              let sample = autoreleasepool(invoking: { self.pairs[index].0.copyNextSampleBuffer() })
+              var sample = autoreleasepool(invoking: { self.pairs[index].0.copyNextSampleBuffer() })
             else {
               ended = true; input.markAsFinished()
               if self.reader.status == .failed {
@@ -253,6 +258,7 @@ private final class SampleTransfer: @unchecked Sendable {
               }
               self.remaining -= 1
               if self.remaining == 0 {
+                if let endTime = self.endTime { self.writer.endSession(atSourceTime: endTime) }
                 self.writer.finishWriting { [self] in
                   self.queue.async {
                     self.terminate(
@@ -263,12 +269,19 @@ private final class SampleTransfer: @unchecked Sendable {
               }
               return
             }
+            // Edit boundaries arrive as buffers without samples or usable times.
+            if input.mediaType == .video, CMSampleBufferGetNumSamples(sample) == 0 { continue }
             if input.mediaType == .video, let maxFps = self.maxFps {
               let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
               if self.firstVideoTime == nil { self.firstVideoTime = time }
               let position = (time - self.firstVideoTime!) * maxFps
               if position + 0.000001 < self.nextVideoIndex { continue }
               self.nextVideoIndex = floor(position + 0.000001) + 1
+            }
+            if input.mediaType == .video, let prepareVideo = self.prepareVideo {
+              guard let prepared = try autoreleasepool(invoking: { try prepareVideo(sample) })
+              else { continue }
+              sample = prepared
             }
             if input.mediaType == .audio, let gain = self.audioGain,
               let block = CMSampleBufferGetDataBuffer(sample)
@@ -332,9 +345,12 @@ private final class SampleTransfer: @unchecked Sendable {
     }
   }
 }
+/// `prepareVideo` runs after the frame-rate cap, so dropped frames cost only their decoding. It returns
+/// nil to skip a buffer. `endTime` hides reference frames that copied streams carry past the end.
 func transferSamples(
   reader: AVAssetReader, writer: AVAssetWriter, pairs: [(AVAssetReaderOutput, AVAssetWriterInput)],
-  duration: Double = 0, maxFps: Double? = nil, audioGain: Double? = nil
+  duration: Double = 0, maxFps: Double? = nil, audioGain: Double? = nil,
+  prepareVideo: ((CMSampleBuffer) throws -> CMSampleBuffer?)? = nil, endTime: CMTime? = nil
 ) async throws {
   guard let control = MediaJob.current?.control else {
     throw MediaJob.error("Missing media job context.")
@@ -342,7 +358,8 @@ func transferSamples(
   try await withCheckedThrowingContinuation { continuation in
     SampleTransfer(
       reader: reader, writer: writer, pairs: pairs, control: control, duration: duration,
-      maxFps: maxFps, audioGain: audioGain, continuation: continuation
+      maxFps: maxFps, audioGain: audioGain, prepareVideo: prepareVideo, endTime: endTime,
+      continuation: continuation
     ).start()
   }
 }

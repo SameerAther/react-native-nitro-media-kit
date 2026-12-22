@@ -64,6 +64,7 @@ import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /** No codecs, bitmaps, Surfaces or per-call buffers survive an operation. */
 @android.annotation.SuppressLint("UnsafeOptInUsageError")
@@ -225,13 +226,49 @@ class NitroMediaKit constructor(
 
   override fun getMediaInfo(inputUri: String): Promise<MediaInfoResult> =
     execute(OperationType.GETMEDIAINFO, inputUri) { job ->
-      val file = job.resolve(inputUri)
-      val (type, media) = inspect(file)
+      val (type, media) = reading(job, inputUri) { inspect(it) }
       makeResult(true, OperationType.GETMEDIAINFO, type, inputUri, media = media)
     }
 
-  internal fun inspect(file: File): Pair<MediaType, MediaInfoMedia> {
-    val image = detectImageInfo(file.path)
+  /** Reads remote media in byte ranges, downloading it only when the server or container needs that. */
+  internal suspend fun <T> reading(
+    job: MediaJob,
+    source: String,
+    body: (MediaInput) -> T,
+  ): T {
+    MediaInput.remote(source, job.control)?.let { remote ->
+      try {
+        return withContext(Dispatchers.IO) { body(remote) }
+      } catch (error: Exception) {
+        job.control.check()
+        if (error is CancellationException) throw error
+      }
+    }
+    return body(MediaInput.local(job.resolve(source)))
+  }
+
+  /** Runs on the remote URL when possible, then on a full copy if the connection or container fails. */
+  internal suspend fun <T> withFrames(
+    job: MediaJob,
+    source: String,
+    input: MediaInput,
+    body: suspend (Uri) -> T,
+  ): T {
+    if (input.isRemote) {
+      try {
+        return body(input.uri)
+      } catch (error: Exception) {
+        job.control.check()
+        if (error is CancellationException) throw error
+      }
+    }
+    return body(Uri.fromFile(job.resolve(source)))
+  }
+
+  internal fun inspect(file: File): Pair<MediaType, MediaInfoMedia> = inspect(MediaInput.local(file))
+
+  internal fun inspect(input: MediaInput): Pair<MediaType, MediaInfoMedia> {
+    val image = input.file?.let { detectImageInfo(it.path) }
     if (image != null) {
       return MediaType.IMAGE to
         requireNotNull(
@@ -241,7 +278,7 @@ class NitroMediaKit constructor(
             height = image.displayHeight.toDouble(),
             fps = null,
             format = image.extension,
-            sizeBytes = file.length().toDouble(),
+            sizeBytes = input.sizeBytes.toDouble(),
             audioTracks = 0.0,
             videoTracks = 0.0,
           ),
@@ -249,15 +286,15 @@ class NitroMediaKit constructor(
     }
     val info =
       try {
-        detectVideoInfo(file.path)
+        detectVideoInfo(input)
       } catch (videoError: Exception) {
-        val (duration, format) = AudioEngine.probe(file)
+        val (duration, format) = AudioEngine.probe(input)
         return MediaType.AUDIO to
           requireNotNull(
             buildMediaInfo(
               durationMs = duration,
-              format = file.extension,
-              sizeBytes = file.length().toDouble(),
+              format = input.format,
+              sizeBytes = input.sizeBytes.toDouble(),
               audioTracks = 1.0,
               videoTracks = 0.0,
               codec = format.getString(MediaFormat.KEY_MIME),
@@ -273,8 +310,8 @@ class NitroMediaKit constructor(
           width = info.displayWidth.toDouble(),
           height = info.displayHeight.toDouble(),
           fps = info.fps.takeIf { it > 0 },
-          format = file.extension,
-          sizeBytes = file.length().toDouble(),
+          format = input.format,
+          sizeBytes = input.sizeBytes.toDouble(),
           audioTracks = info.audioTracks.toDouble(),
           videoTracks = 1.0,
           codec = info.mime,
@@ -412,7 +449,6 @@ class NitroMediaKit constructor(
             .setEffects(Effects(emptyList(), listOf(presentation)))
             .build()
         }
-      val output = job.output("mp4")
       val hdr = infos.any { it.hdr }
       val mergedSource =
         VideoSource(
@@ -433,15 +469,44 @@ class NitroMediaKit constructor(
           basicOptions(null, null, null, CompressionPreset.PRESERVE, null, null, false, null),
           forceEncode = true,
         )
+      var output = job.output("mp4")
+      val joined =
+        if (StreamCopy.canJoin(files)) {
+          try {
+            transform(
+              items,
+              output,
+              includeAudio = audioSource != null,
+              control = job.control,
+              plan = plan,
+              transmuxVideo = true,
+            ).takeIf {
+              val actual = detectVideoInfo(output.path)
+              kotlin.math.abs(actual.durationMs - mergedSource.durationMs) < 500 &&
+                actual.displayWidth == first.displayWidth &&
+                actual.displayHeight == first.displayHeight
+            }
+          } catch (error: Exception) {
+            // Unusual timestamps can still defeat a copy; encoding handles them.
+            job.control.check()
+            if (error is CancellationException) throw error
+            null
+          }
+        } else {
+          null
+        }
       val exported =
-        transform(
-          items,
-          output,
-          videoKbps = plan.bitrateKbps,
-          includeAudio = audioSource != null,
-          control = job.control,
-          plan = plan,
-        )
+        joined ?: run {
+          output = job.output("mp4")
+          transform(
+            items,
+            output,
+            videoKbps = plan.bitrateKbps,
+            includeAudio = audioSource != null,
+            control = job.control,
+            plan = plan,
+          )
+        }
       outputResult(OperationType.MERGEVIDEOS, videos.first(), output)
         .also {
           require(!hdr || it.media?.hdr == true) { "Encoder could not preserve merged HDR output." }
@@ -454,7 +519,7 @@ class NitroMediaKit constructor(
               (SystemClock.elapsedRealtime() - job.control.started).toDouble(),
               output.length().toDouble(),
               job.control.peakMemoryBytes,
-              VideoProcessingPath.ENCODED,
+              if (joined != null) VideoProcessingPath.COPIED else VideoProcessingPath.ENCODED,
               if (audioSource ==
                 null
               ) {
@@ -466,9 +531,9 @@ class NitroMediaKit constructor(
               } else {
                 AudioProcessingPath.ENCODED
               },
-              exported.videoMimeType,
+              exported.videoMimeType ?: mergedSource.mime,
               plan.estimatedSizeBytes,
-              exported.videoFrameCount.toDouble().takeIf { it > 0 },
+              exported.videoFrameCount.toDouble().takeIf { it > 0 && joined == null },
             ),
         )
     }
@@ -550,8 +615,7 @@ class NitroMediaKit constructor(
       require(timeMs.isFinite() && timeMs >= 0) { "timeMs must be finite and nonnegative." }
       require(edge.isFinite() && edge >= 1 && edge <= 8192) { "maxLongEdge must be in [1, 8192]." }
       require(quality.isFinite() && quality in 0.0..1.0) { "quality must be in [0, 1]." }
-      val file = job.resolve(video)
-      val info = detectVideoInfo(file.path)
+      val (media, info) = reading(job, video) { it to detectVideoInfo(it) }
       require(timeMs < info.durationMs) { "timeMs must be less than the video duration." }
       val boundedEdge =
         ExportPlanner.imageEdge(
@@ -562,67 +626,69 @@ class NitroMediaKit constructor(
           Runtime.getRuntime().maxMemory(),
         )
       val (width, height) = computeScaledDimensions(info.displayWidth, info.displayHeight, boundedEdge)
-      imagePermits.withPermit {
-        withContext(frameDispatcher) {
-          val extractor =
-            FrameExtractor
-              .Builder(applicationContext, MediaItem.fromUri(Uri.fromFile(file)))
-              .setSeekParameters(
-                if ((options?.precision ?: ThumbnailPrecision.PRECISE) ==
-                  ThumbnailPrecision.PRECISE
-                ) {
-                  SeekParameters.EXACT
-                } else {
-                  SeekParameters.CLOSEST_SYNC
-                },
-              ).setEffects(
-                listOf(Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT)),
-              ).build()
-          try {
-            val future = extractor.getFrame(timeMs.toLong())
-            val hook = job.control.onCancel { future.cancel(true) }
-            val frame =
-              try {
-                suspendCancellableCoroutine<FrameExtractor.Frame> { continuation ->
-                  future.addListener({
-                    runCatching { future.get() }
-                      .onSuccess {
-                        if (continuation.isActive) {
-                          continuation.resume(
-                            it,
-                          )
-                        }
-                      }.onFailure { if (continuation.isActive) continuation.resumeWithException(it) }
-                  }, MoreExecutors.directExecutor())
-                  continuation.invokeOnCancellation { future.cancel(true) }
+      withFrames(job, video, media) { frames ->
+        imagePermits.withPermit {
+          withContext(frameDispatcher) {
+            val extractor =
+              FrameExtractor
+                .Builder(applicationContext, MediaItem.fromUri(frames))
+                .setSeekParameters(
+                  if ((options?.precision ?: ThumbnailPrecision.PRECISE) ==
+                    ThumbnailPrecision.PRECISE
+                  ) {
+                    SeekParameters.EXACT
+                  } else {
+                    SeekParameters.CLOSEST_SYNC
+                  },
+                ).setEffects(
+                  listOf(Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT)),
+                ).build()
+            try {
+              val future = extractor.getFrame(timeMs.toLong())
+              val hook = job.control.onCancel { future.cancel(true) }
+              val frame =
+                try {
+                  suspendCancellableCoroutine<FrameExtractor.Frame> { continuation ->
+                    future.addListener({
+                      runCatching { future.get() }
+                        .onSuccess {
+                          if (continuation.isActive) {
+                            continuation.resume(
+                              it,
+                            )
+                          }
+                        }.onFailure { if (continuation.isActive) continuation.resumeWithException(it) }
+                    }, MoreExecutors.directExecutor())
+                    continuation.invokeOnCancellation { future.cancel(true) }
+                  }
+                } finally {
+                  hook.close()
                 }
-              } finally {
-                hook.close()
+              // Keep SDK-owned frames valid for Media3's deduplicated seeks.
+              run {
+                job.control.check()
+                val output = job.output("jpg")
+                output.outputStream().use {
+                  check(
+                    frame.bitmap.compress(
+                      Bitmap.CompressFormat.JPEG,
+                      (
+                        quality *
+                          100
+                      ).roundToInt(),
+                      it,
+                    ),
+                  )
+                }
+                outputResult(
+                  OperationType.EXTRACTTHUMBNAIL,
+                  video,
+                  output,
+                ).copy(actualTimeMs = frame.presentationTimeMs.toDouble())
               }
-            // Keep SDK-owned frames valid for Media3's deduplicated seeks.
-            run {
-              job.control.check()
-              val output = job.output("jpg")
-              output.outputStream().use {
-                check(
-                  frame.bitmap.compress(
-                    Bitmap.CompressFormat.JPEG,
-                    (
-                      quality *
-                        100
-                    ).roundToInt(),
-                    it,
-                  ),
-                )
-              }
-              outputResult(
-                OperationType.EXTRACTTHUMBNAIL,
-                video,
-                output,
-              ).copy(actualTimeMs = frame.presentationTimeMs.toDouble())
+            } finally {
+              extractor.close()
             }
-          } finally {
-            extractor.close()
           }
         }
       }
@@ -712,7 +778,7 @@ class NitroMediaKit constructor(
     operation: OperationType,
     sourceInfo: VideoSource? = null,
   ): MediaInfoResult =
-    imagePermits.withPermit {
+    exportPermits.withPermit {
       exportResolvedOwned(job, input, inputUri, options, operation, sourceInfo)
     }
 
@@ -740,7 +806,8 @@ class NitroMediaKit constructor(
     require(!(source.bitDepth > 8 && !source.hdr && plan.color != ColorPolicy.SDR && !plan.canCopy)) {
       "This device pipeline cannot guarantee high-bit-depth SDR re-encoding; choose sdr conversion explicitly."
     }
-    if (options.copyPolicy == CopyPolicy.REQUIRE_COPY ||
+    val hidesTrimmedFrames = plan.canCopy && actualTrim != null && options.trimMode == TrimMode.EXACT_COPY
+    if ((options.copyPolicy == CopyPolicy.REQUIRE_COPY && !hidesTrimmedFrames) ||
       (
         plan.canCopy &&
           options.audioEdit == null &&
@@ -791,11 +858,13 @@ class NitroMediaKit constructor(
           ),
       )
     }
-    val videoEffects = OverlayEngine.geometry(source, plan, options.geometry).toMutableList()
+    val videoEffects = mutableListOf<androidx.media3.common.Effect>()
+    // Dropped frames should not pay for cropping and scaling.
+    if (plan.timing == FrameRatePolicy.CAP) videoEffects.add(CappedFrameRateEffect(plan.fps))
+    videoEffects.addAll(OverlayEngine.geometry(source, plan, options.geometry))
     val prepared = OverlayEngine.prepare(this, job, options, plan, includeLegacyWatermark = true)
     when (plan.timing) {
-      FrameRatePolicy.PRESERVE -> Unit
-      FrameRatePolicy.CAP -> videoEffects.add(CappedFrameRateEffect(plan.fps))
+      FrameRatePolicy.PRESERVE, FrameRatePolicy.CAP -> Unit
       FrameRatePolicy.CONSTANT ->
         videoEffects.addAll(
           ConstantFrameRateEffect.create(
@@ -825,12 +894,9 @@ class NitroMediaKit constructor(
         media.setClippingConfiguration(
           MediaItem.ClippingConfiguration
             .Builder()
-            .setStartPositionUs(
-              (
-                it.startMs *
-                  1000
-              ).toLong(),
-            ).setEndPositionUs((it.endMs * 1000).toLong())
+            .setStartPositionUs((it.startMs * 1000).roundToLong())
+            .setEndPositionUs((it.endMs * 1000).roundToLong())
+            .setStartsAtKeyFrame(plan.canCopy && options.trimMode == TrimMode.KEYFRAME)
             .build(),
         )
       }
@@ -842,28 +908,46 @@ class NitroMediaKit constructor(
             AudioEngine.speed(options.speed ?: 1.0),
           ).setRemoveAudio(plan.audio == AudioPolicy.MUTE || (options.audioEdit?.trackIndex ?: 0.0) > 0)
           .setEffects(Effects(audioEffects, videoEffects))
-          .build()
+          .apply {
+            // The decoder discards surplus frames before they reach the GPU. It takes whole rates only.
+            if (plan.timing == FrameRatePolicy.CAP && plan.fps % 1 == 0.0) setFrameRate(plan.fps.toInt())
+          }.build()
       val output = job.output("mp4")
       val exported =
-        transform(
-          listOf(item),
-          output,
-          videoKbps = if (plan.canCopy) null else plan.bitrateKbps,
-          audioKbps =
-            if (plan.audio == AudioPolicy.STEREO ||
-              options.video?.audioBitrateKbps != null
-            ) {
-              plan.audioBitrateKbps
-            } else {
-              null
-            },
-          includeAudio = plan.audio != AudioPolicy.MUTE && info.audioTracks > 0,
-          preserveMetadata =
-            options.preserveMetadata ?: false,
-          control = job.control,
-          plan = plan,
-          compositionOverride = AudioEngine.composition(job, item, input, source, effective, plan),
-        )
+        try {
+          transform(
+            listOf(item),
+            output,
+            videoKbps = if (plan.canCopy) null else plan.bitrateKbps,
+            audioKbps =
+              if (plan.audio == AudioPolicy.STEREO ||
+                options.video?.audioBitrateKbps != null
+              ) {
+                plan.audioBitrateKbps
+              } else {
+                null
+              },
+            includeAudio = plan.audio != AudioPolicy.MUTE && info.audioTracks > 0,
+            preserveMetadata =
+              options.preserveMetadata ?: false,
+            control = job.control,
+            plan = plan,
+            compositionOverride = AudioEngine.composition(job, item, input, source, effective, plan),
+            hideTrimmedFrames = hidesTrimmedFrames,
+          )
+        } catch (error: ExportException) {
+          job.control.check()
+          if (!hidesTrimmedFrames || options.copyPolicy == CopyPolicy.REQUIRE_COPY) throw error
+          // Media3 refuses to copy some tracks, such as those with non-square pixels.
+          return exportResolvedOwned(
+            job,
+            input,
+            inputUri,
+            options.copy(trimMode = TrimMode.ACCURATE),
+            operation,
+            source,
+          )
+        }
       job.control.emit(ExportStage.VALIDATING)
       val result = outputResult(operation, inputUri, output)
       val warnings = mutableListOf<MediaInfoWarning>()
@@ -991,6 +1075,8 @@ class NitroMediaKit constructor(
     control: PipelineControl,
     plan: VideoPlan? = null,
     compositionOverride: Composition? = null,
+    transmuxVideo: Boolean = false,
+    hideTrimmedFrames: Boolean = false,
   ): ExportResult =
     workMutex.withLock {
       control.check()
@@ -1025,6 +1111,7 @@ class NitroMediaKit constructor(
                 .setAudioMimeType(MimeTypes.AUDIO_AAC)
                 .setEncoderFactory(factory.build())
                 .setMuxerFactory(MetadataMuxerFactory(preserveMetadata))
+                .experimentalSetMp4EditListTrimEnabled(hideTrimmedFrames)
                 .setAssetLoaderFactory(
                   DefaultAssetLoaderFactory(
                     applicationContext,
@@ -1110,7 +1197,8 @@ class NitroMediaKit constructor(
                       } else {
                         Composition.HDR_MODE_KEEP_HDR
                       },
-                    ).build()
+                    ).setTransmuxVideo(transmuxVideo)
+                    .build()
               transformer.start(composition, output.path)
               handler.post(poll)
             } catch (
@@ -1136,6 +1224,9 @@ class NitroMediaKit constructor(
 
     // Serial across HybridObject instances: device hardware encoders are scarce.
     private val workMutex = Mutex()
+
+    // Held for a whole export so queued jobs do not all keep decoded overlays in memory.
+    internal val exportPermits = Semaphore(1)
     internal val imagePermits = Semaphore(1)
     internal val frameDispatcher by lazy { bitmapExecutor.asCoroutineDispatcher() }
     private val bitmapExecutor =
@@ -1265,7 +1356,6 @@ class NitroMediaKit constructor(
     val displayWidth: Int,
     val displayHeight: Int,
     val rotationDegrees: Int,
-    val hasAlpha: Boolean,
     val sizeBytes: Long,
     val extension: String?,
   )
@@ -1297,8 +1387,9 @@ class NitroMediaKit constructor(
   )
 
   private data class ImageCompressionPlan(
+    /** AUTO is resolved from the decoded pixels. */
     val format: CompressImageFormat,
-    val quality: Double?,
+    val jpegQuality: Double,
     val maxLongEdge: Int,
   )
 
@@ -1327,7 +1418,6 @@ class NitroMediaKit constructor(
     val isRotated = rotationDegrees == 90 || rotationDegrees == 270
     val displayWidth = if (isRotated) bounds.outHeight else bounds.outWidth
     val displayHeight = if (isRotated) bounds.outWidth else bounds.outHeight
-    val hasAlpha = detectImageAlpha(localPath, bounds.outWidth, bounds.outHeight)
 
     return DetectedImageInfo(
       width = bounds.outWidth,
@@ -1335,7 +1425,6 @@ class NitroMediaKit constructor(
       displayWidth = displayWidth,
       displayHeight = displayHeight,
       rotationDegrees = rotationDegrees,
-      hasAlpha = hasAlpha,
       sizeBytes = if (file.exists()) file.length() else 0L,
       extension =
         bounds.outMimeType?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
@@ -1343,15 +1432,17 @@ class NitroMediaKit constructor(
     )
   }
 
-  internal fun detectVideoInfo(localPath: String): DetectedVideoInfo {
+  internal fun detectVideoInfo(localPath: String): DetectedVideoInfo =
+    detectVideoInfo(MediaInput.local(File(localPath)))
+
+  internal fun detectVideoInfo(input: MediaInput): DetectedVideoInfo {
     var extractor: MediaExtractor? = null
     var retriever: MediaMetadataRetriever? = null
     try {
-      val file = File(localPath)
-      val extension = file.extension.lowercase().ifEmpty { null }
-      val sizeBytes = if (file.exists()) file.length() else 0L
+      val extension = input.format.ifEmpty { null }
+      val sizeBytes = input.sizeBytes
 
-      retriever = MediaMetadataRetriever().apply { setDataSource(localPath) }
+      retriever = MediaMetadataRetriever().also { input.attach(it) }
       val durationMs =
         retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toDoubleOrNull()
           ?: throw UnsupportedMediaException("Unable to read video duration.")
@@ -1371,8 +1462,9 @@ class NitroMediaKit constructor(
       var channels = 0
       var sampleRate = 0
 
-      extractor = MediaExtractor().apply { setDataSource(localPath) }
+      extractor = MediaExtractor().also { input.attach(it) }
       var audioTracks = 0
+      var audioBitrate = 0.0
       var hasVideoTrack = false
       for (i in 0 until extractor.trackCount) {
         val format = extractor.getTrackFormat(i)
@@ -1436,6 +1528,9 @@ class NitroMediaKit constructor(
           }
         } else if (mime.startsWith("audio/")) {
           audioTracks++
+          if (format.containsKey(MediaFormat.KEY_BIT_RATE)) {
+            audioBitrate += format.getInteger(MediaFormat.KEY_BIT_RATE) / 1000.0
+          }
           if (audioTracks == 1) {
             channels =
               if (format.containsKey(
@@ -1482,6 +1577,8 @@ class NitroMediaKit constructor(
         if (gaps.isNotEmpty()) fps = 1_000_000.0 / gaps[gaps.size / 2]
       }
       require(durationMs.isFinite() && durationMs > 0) { "Invalid video duration." }
+      // Many recorders omit the track bitrate; the rest of the file bounds it.
+      val averageBitrate = (sizeBytes * 8 / durationMs - audioBitrate).takeIf { it > 0 }
       val safeWidth = requireNotNull(width).also { require(it > 0) { "Invalid video width." } }
       val safeHeight = requireNotNull(height).also { require(it > 0) { "Invalid video height." } }
       val safeFps = fps?.takeIf { it.isFinite() && it > 0 } ?: 0.0
@@ -1504,7 +1601,7 @@ class NitroMediaKit constructor(
         mime = mimeType,
         hdr = hdr,
         bitDepth = bitDepth,
-        bitrateKbps = bitrate,
+        bitrateKbps = bitrate?.takeIf { it > 0 } ?: averageBitrate,
         audioChannels = channels,
         audioSampleRate = sampleRate,
       )
@@ -1531,13 +1628,6 @@ class NitroMediaKit constructor(
         warning("IMAGE_SIZE_LIMIT", "Output dimensions are bounded by the preset and image memory budget.")
     }
 
-    if (plan.format == CompressImageFormat.PNG && imageOptions?.quality != null) {
-      warnings +=
-        warning(
-          code = "IMAGE_QUALITY_IGNORED",
-          message = "`image.quality` is ignored for PNG output.",
-        )
-    }
     if (imageInfo.sizeBytes in 1..(400 * 1024L) &&
       plan.maxLongEdge >= maxOf(imageInfo.displayWidth, imageInfo.displayHeight)
     ) {
@@ -1601,12 +1691,26 @@ class NitroMediaKit constructor(
           Bitmap.createScaledBitmap(orientedBitmap, targetWidth, targetHeight, true)
         }
 
-      val outputExt = if (plan.format == CompressImageFormat.PNG) "png" else "jpg"
+      val format =
+        when {
+          plan.format != CompressImageFormat.AUTO -> plan.format
+          hasTransparentPixels(resizedBitmap) -> CompressImageFormat.PNG
+          else -> CompressImageFormat.JPEG
+        }
+      if (format == CompressImageFormat.PNG && imageOptions?.quality != null) {
+        warnings +=
+          warning(
+            code = "IMAGE_QUALITY_IGNORED",
+            message = "`image.quality` is ignored for PNG output.",
+          )
+      }
+
+      val outputExt = if (format == CompressImageFormat.PNG) "png" else "jpg"
       val outputFile = job.output(outputExt)
 
       val encoded =
         FileOutputStream(outputFile).use { output ->
-          when (plan.format) {
+          when (format) {
             CompressImageFormat.PNG ->
               resizedBitmap.compress(
                 Bitmap.CompressFormat.PNG,
@@ -1615,7 +1719,7 @@ class NitroMediaKit constructor(
               )
 
             else -> {
-              val qualityInt = ((plan.quality ?: 0.8) * 100.0).roundToInt().coerceIn(0, 100)
+              val qualityInt = (plan.jpegQuality * 100.0).roundToInt().coerceIn(0, 100)
               resizedBitmap.compress(Bitmap.CompressFormat.JPEG, qualityInt, output)
             }
           }
@@ -1626,7 +1730,7 @@ class NitroMediaKit constructor(
       }
 
       if (options.preserveMetadata) {
-        if (plan.format == CompressImageFormat.PNG) {
+        if (format == CompressImageFormat.PNG) {
           warnings +=
             warning(
               code = "METADATA_PRESERVE_PARTIAL",
@@ -1724,14 +1828,6 @@ class NitroMediaKit constructor(
         Runtime.getRuntime().maxMemory() / if (Build.VERSION.SDK_INT < 28) 2 else 1,
       )
 
-    val explicitFormat = imageOptions?.format ?: CompressImageFormat.AUTO
-    val outputFormat =
-      when (explicitFormat) {
-        CompressImageFormat.AUTO -> if (info.hasAlpha) CompressImageFormat.PNG else CompressImageFormat.JPEG
-        CompressImageFormat.JPEG -> CompressImageFormat.JPEG
-        CompressImageFormat.PNG -> CompressImageFormat.PNG
-      }
-
     val manualQuality =
       imageOptions?.quality?.also { quality ->
         requireFinite(quality, "image.quality")
@@ -1755,16 +1851,9 @@ class NitroMediaKit constructor(
         CompressionPreset.SMALL -> 0.72
       }
 
-    val outputQuality =
-      if (outputFormat == CompressImageFormat.JPEG) {
-        manualQuality ?: presetQuality
-      } else {
-        null
-      }
-
     return ImageCompressionPlan(
-      format = outputFormat,
-      quality = outputQuality,
+      format = imageOptions?.format ?: CompressImageFormat.AUTO,
+      jpegQuality = manualQuality ?: presetQuality,
       maxLongEdge = targetLongEdge,
     )
   }
@@ -1872,23 +1961,13 @@ class NitroMediaKit constructor(
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
   }
 
-  private fun detectImageAlpha(
-    path: String,
-    width: Int,
-    height: Int,
-  ): Boolean {
-    val bitmap =
-      BitmapFactory.decodeFile(
-        path,
-        BitmapFactory.Options().apply {
-          inPreferredConfig = Bitmap.Config.ARGB_8888
-          inSampleSize = ExportPlanner.sampleSize(width, height, 64)
-        },
-      ) ?: return false
-    return try {
-      bitmap.hasAlpha()
-    } finally {
-      bitmap.recycle()
+  /** Many opaque images carry an alpha channel, so its presence alone says nothing about content. */
+  private fun hasTransparentPixels(bitmap: Bitmap): Boolean {
+    if (!bitmap.hasAlpha()) return false
+    val row = IntArray(bitmap.width)
+    return (0 until bitmap.height).any { y ->
+      bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
+      row.any { it ushr 24 != 255 }
     }
   }
 

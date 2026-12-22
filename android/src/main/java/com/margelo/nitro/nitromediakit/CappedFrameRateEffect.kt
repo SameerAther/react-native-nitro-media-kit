@@ -8,7 +8,10 @@ import androidx.media3.effect.GlShaderProgram
 import java.util.concurrent.Executor
 import kotlin.math.floor
 
-/** Select at most one source frame per target time bucket, retaining its original timestamp. */
+/**
+ * Select at most one source frame per target time bucket, retaining its original timestamp. Decoders can drop
+ * most surplus frames earlier; this pass-through enforces fractional rates and irregular sources.
+ */
 @android.annotation.SuppressLint("UnsafeOptInUsageError")
 internal class CappedFrameRateEffect(
   private val fps: Double,
@@ -24,6 +27,9 @@ internal class CappedFrameRateEffect(
     private var input: GlShaderProgram.InputListener = object : GlShaderProgram.InputListener {}
     private var output: GlShaderProgram.OutputListener = object : GlShaderProgram.OutputListener {}
     private var firstTime: Long? = null
+
+    // Containers truncate times to microseconds, which puts frames just before the bucket they belong to.
+    private val tolerance = 2 * fps / 1_000_000
     private var nextIndex = 0.0
     private var pending: GlTextureInfo? = null
     private var ending = false
@@ -50,11 +56,11 @@ internal class CappedFrameRateEffect(
       check(pending == null && !ending) { "Frame cap backpressure violated." }
       if (firstTime == null) firstTime = presentationTimeUs
       val position = (presentationTimeUs - requireNotNull(firstTime)) * fps / 1_000_000
-      if (position + 0.000001 < nextIndex) {
+      if (position + tolerance < nextIndex) {
         input.onInputFrameProcessed(texture)
         input.onReadyToAcceptInputFrame()
       } else {
-        nextIndex = floor(position + 0.000001) + 1
+        nextIndex = floor(position + tolerance) + 1
         pending = texture
         output.onOutputFrameAvailable(texture, presentationTimeUs)
       }

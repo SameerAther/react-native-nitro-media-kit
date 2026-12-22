@@ -189,13 +189,15 @@ Ranges use `0 <= startMs < endMs <= source duration`. The default `trimMode: 'ac
 
 `trimMode: 'keyframe'` expands the range to the preceding video sync sample and the next sync sample at or after the requested end. Read `result.actualTrim` for the selected source range.
 
+`trimMode: 'exact-copy'` follows the requested range without re-encoding. The file keeps the frames between the preceding keyframe and the cut, and an MP4 edit list tells players to skip them. **Players that ignore edit lists show those extra frames, and anyone with the file can recover them.** Use `accurate` when the removed footage must be gone.
+
 | `copyPolicy`   | Behavior                                           |
 | -------------- | -------------------------------------------------- |
 | `auto`         | Default; copy compatible streams when edits permit |
 | `require-copy` | Fail if video or audio would require encoding      |
 | `encode`       | Force video encoding                               |
 
-Keyframe trimming can use stream copy when compatible. Spatial edits, watermarks, overlays, and speed changes require video encoding.
+Keyframe and exact-copy trimming can use stream copy when compatible. Spatial edits, watermarks, overlays, and speed changes require video encoding; an `exact-copy` trim combined with them is encoded accurately instead. On Android, so is one with `audioEdit`.
 
 ## Thumbnails and storyboards
 
@@ -273,7 +275,6 @@ import { extractAudio } from 'react-native-nitro-media-kit';
 const audio = await extractAudio('/path/to/input.mp4', {
   trackIndex: 0,
   trim: { startMs: 1000, endMs: 6000 },
-  bitrateKbps: 192,
 });
 console.log(
   audio.outputUri,
@@ -283,7 +284,7 @@ console.log(
 );
 ```
 
-Output is AAC in an M4A file; bitrate defaults to 192 kbps. `asset.extractAudio(options)` provides the same operation for an open input.
+Output is AAC in an M4A file. Without `bitrateKbps`, AAC sources are copied unchanged when possible and keep their bitrate; other sources are encoded at up to 192 kbps. Set `bitrateKbps` to force encoding. On iOS, bitrates are adjusted to the range AAC supports for the sample rate and channel count, and sources above 48 kHz are resampled to 44.1 or 48 kHz. This also applies to normalization and video exports. `asset.extractAudio(options)` provides the same operation for an open input.
 
 ### Loudness analysis and normalization
 
@@ -331,12 +332,12 @@ Exports default to `preserve`; `compressMedia` defaults to `auto`. Explicit sett
 | `colorPolicy`      | `preserve`, `sdr`, or `reject-hdr`                           |
 | `videoBitrateKbps` | 300–160000                                                   |
 | `targetSizeBytes`  | Estimated target; cannot be combined with `videoBitrateKbps` |
-| `audioBitrateKbps` | 32–512; requests audio encoding                              |
+| `audioBitrateKbps` | 32–512; requests audio encoding within AAC limits            |
 | `keepAudio`        | Compatibility alias; `false` means mute                      |
 
 `preserve` timing retains source presentation times and cannot be combined with `maxFps`. `cap` drops excess frames, retaining selected timestamps and never increasing FPS. Supplying `maxFps` selects `cap` unless overridden. `constant` requires `maxFps` and repeats or drops frames to produce a regular timestamp grid.
 
-Bitrate estimates account for resolution, FPS, codec, duration, audio, and container overhead. HEVC uses a lower nominal bitrate budget. Actual sizes can differ; inspect `TARGET_SIZE_EXCEEDED` or `LIMITED_SAVINGS` warnings. Use `limits.maxOutputBytes` for a hard output-file budget. Compression can produce a larger file.
+Bitrate estimates account for resolution, FPS, codec, duration, audio, and container overhead. HEVC uses a lower nominal bitrate budget. Outside `preserve`, presets for a single video also stay within its source bitrate, with a 300 kbps minimum; the ceiling rises for faster playback, a larger canvas, or conversion from another codec to H.264. Actual sizes can differ; inspect `TARGET_SIZE_EXCEEDED` or `LIMITED_SAVINGS` warnings. iOS reports `AUDIO_BITRATE_ADJUSTED` when AAC cannot use the requested audio bitrate in a single-video export. Use `limits.maxOutputBytes` for a hard output-file budget. Compression can produce a larger file.
 
 ### HDR and color
 
@@ -348,7 +349,7 @@ Re-encoding does not guarantee identical Dolby Vision dynamic metadata, HDR mast
 
 ### Images
 
-`compressMedia` accepts `image: { format, quality, maxLongEdge }`. Formats are `auto`, `jpeg`, and `png`; `auto` selects PNG for alpha. PNG ignores quality and reports a warning. Image presets have their own size and quality budgets.
+`compressMedia` accepts `image: { format, quality, maxLongEdge }`. Formats are `auto`, `jpeg`, and `png`; `auto` selects PNG when the image has transparent pixels and JPEG otherwise. PNG ignores quality and reports a warning. Image presets have their own size and quality budgets.
 
 Image decoding applies orientation and downsampling with a 16-megapixel ceiling and platform memory limits. Explicit oversized requests fail; automatic dimensions can be reduced. `preserveMetadata` defaults to `false`. Preservation is partial and can retain EXIF/GPS; orientation is applied to pixels and normalized in output metadata.
 
@@ -405,11 +406,13 @@ console.log(result.outputUri);
 | `convertImageToVideo(uri, seconds)`   | Silent 30 FPS H.264 MP4; at most 1920 pixels on the long edge               |
 | `extractThumbnail(uri, options?)`     | Extract one oriented JPEG                                                   |
 
+`mergeVideos` copies the video when every clip has the same codec configuration, size, and orientation and no hidden frames, as clips from one recorder usually do; this needs iOS 16 or later on iOS. Other inputs are encoded. `diagnostics.videoPath` reports which happened.
+
 `createVideoJob(uri, options?, onProgress?)` is the compatibility job wrapper. It returns `{ id, result, cancel }`: `result` is a **Promise property**, and `cancel()` returns `Promise<boolean>`. The native `ExportJob` instead exposes a **`result()` method** and synchronous `cancel()`. Compatibility export failures resolve with `ok: false`; native job failures reject.
 
 ## Files and resource limits
 
-Inputs accept absolute paths, percent-encoded `file://` URIs, HTTP(S), and readable Android `content://` URIs. Grant provider access before processing. Remote/provider inputs stream into private temporary files; repeated inputs within a job reuse their resolution. Local files are leased while active work uses them.
+Inputs accept absolute paths, percent-encoded `file://` URIs, HTTP(S), and readable Android `content://` URIs. Grant provider access before processing. Remote/provider inputs stream into private temporary files; repeated inputs within a job reuse their resolution. `getMediaInfo`, `extractThumbnail`, `extractThumbnails`, and `planExport` read only the needed parts of remote audio and video when the server supports byte ranges, and download the file otherwise. Local files are leased while active work uses them.
 
 | `limits` field     | Default          | Accepted range |
 | ------------------ | ---------------- | -------------- |

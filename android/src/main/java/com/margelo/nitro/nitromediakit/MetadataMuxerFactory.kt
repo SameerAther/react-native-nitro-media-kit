@@ -10,6 +10,9 @@ internal class MetadataMuxerFactory(
   private val preserveMetadata: Boolean,
   private val factory: Muxer.Factory = DefaultMuxer.Factory(),
 ) : Muxer.Factory by factory {
+  // Kotlin delegation skips Java default methods, which would report no support.
+  override fun supportsWritingNegativeTimestampsInEditList() = factory.supportsWritingNegativeTimestampsInEditList()
+
   override fun create(path: String): Muxer {
     val delegate = factory.create(path)
     return object : Muxer by delegate {

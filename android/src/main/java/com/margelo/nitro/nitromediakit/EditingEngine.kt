@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.effect.Presentation
 import androidx.media3.exoplayer.SeekParameters
@@ -78,7 +77,16 @@ internal class EditingEngine(
     source: VideoSource? = null,
   ): Promise<ExportPlan> =
     owned(options.limits) { job ->
-      planLocal(job.resolve(uri), options, source).also { job.commitPaths(emptyList()) }
+      val needsFile = source != null || (options.trim != null && options.trimMode == TrimMode.KEYFRAME)
+      val plan =
+        if (needsFile) {
+          planLocal(job.resolve(uri), options, source)
+        } else {
+          val probed = kit.reading(job, uri) { kit.videoSource(kit.detectVideoInfo(it)) }
+          planLocal(File(uri), options, probed)
+        }
+      job.commitPaths(emptyList())
+      plan
     }
 
   fun planLocal(
@@ -109,12 +117,15 @@ internal class EditingEngine(
       null
     ) {
       reasons.add(
-        if (options.trimMode ==
-          TrimMode.KEYFRAME
-        ) {
-          "Trim expands to surrounding keyframes."
-        } else {
-          "Accurate trim requires video encoding."
+        when (options.trimMode) {
+          TrimMode.KEYFRAME -> "Trim expands to surrounding keyframes."
+          TrimMode.EXACT_COPY ->
+            if (p.canCopy) {
+              "Trim copies from the preceding keyframe and hides the extra frames."
+            } else {
+              "Other edits require encoding, so the trim is encoded too."
+            }
+          else -> "Accurate trim requires video encoding."
         },
       )
     }
@@ -265,8 +276,12 @@ internal class EditingEngine(
   ): Promise<ThumbnailBatchResult> =
     owned(null) { job ->
       require(options.timesMs.isNotEmpty() && options.timesMs.size <= 256) { "Request 1–256 thumbnails." }
-      val file = job.resolve(uri)
-      val info = cachedSource ?: kit.videoSource(kit.detectVideoInfo(file.path))
+      val (media, info) =
+        if (cachedSource != null) {
+          MediaInput.local(job.resolve(uri)) to cachedSource
+        } else {
+          kit.reading(job, uri) { it to kit.videoSource(kit.detectVideoInfo(it)) }
+        }
       require(
         options.timesMs.all {
           it.isFinite() && it >= 0 && it < info.durationMs
@@ -306,131 +321,133 @@ internal class EditingEngine(
             h * rows <= 8192,
         ) { "Storyboard exceeds the image memory budget; reduce cell size." }
       }
-      NitroMediaKit.imagePermits.withPermit {
-        withContext(NitroMediaKit.frameDispatcher) {
-          val sprite = columns?.let { Bitmap.createBitmap(w * it, h * requireNotNull(rows), Bitmap.Config.ARGB_8888) }
-          val canvas = sprite?.let { Canvas(it) }
-          canvas?.drawColor(android.graphics.Color.BLACK)
-          val extractor =
-            FrameExtractor
-              .Builder(context, MediaItem.fromUri(Uri.fromFile(file)))
-              .setSeekParameters(
-                if (options.precision ==
-                  ThumbnailPrecision.FAST
-                ) {
-                  SeekParameters.CLOSEST_SYNC
-                } else {
-                  SeekParameters.EXACT
-                },
-              ).setEffects(listOf(Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)))
-              .build()
-          try {
-            val results = arrayOfNulls<ThumbnailResult>(options.timesMs.size)
-            val cells = arrayOfNulls<StoryboardCell>(options.timesMs.size)
-            // Decode in temporal order while preserving the caller's result order.
-            options.timesMs.indices.sortedBy { options.timesMs[it] }.forEach { index ->
-              job.control.check()
-              val requested = options.timesMs[index]
-              val future = extractor.getFrame(requested.toLong())
-              val hook = job.control.onCancel { future.cancel(true) }
-              val frame =
-                try {
-                  suspendCancellableCoroutine<FrameExtractor.Frame> { c ->
-                    future.addListener({
-                      runCatching {
-                        future.get()
-                      }.onSuccess {
-                        if (c.isActive) {
-                          c.resume(
-                            it,
-                          )
-                        }
-                      }.onFailure { if (c.isActive) c.resumeWithException(it) }
-                    }, MoreExecutors.directExecutor())
-                    c.invokeOnCancellation { future.cancel(true) }
+      kit.withFrames(job, uri, media) { source ->
+        NitroMediaKit.imagePermits.withPermit {
+          withContext(NitroMediaKit.frameDispatcher) {
+            val sprite = columns?.let { Bitmap.createBitmap(w * it, h * requireNotNull(rows), Bitmap.Config.ARGB_8888) }
+            val canvas = sprite?.let { Canvas(it) }
+            canvas?.drawColor(android.graphics.Color.BLACK)
+            val extractor =
+              FrameExtractor
+                .Builder(context, MediaItem.fromUri(source))
+                .setSeekParameters(
+                  if (options.precision ==
+                    ThumbnailPrecision.FAST
+                  ) {
+                    SeekParameters.CLOSEST_SYNC
+                  } else {
+                    SeekParameters.EXACT
+                  },
+                ).setEffects(listOf(Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT)))
+                .build()
+            try {
+              val results = arrayOfNulls<ThumbnailResult>(options.timesMs.size)
+              val cells = arrayOfNulls<StoryboardCell>(options.timesMs.size)
+              // Decode in temporal order while preserving the caller's result order.
+              options.timesMs.indices.sortedBy { options.timesMs[it] }.forEach { index ->
+                job.control.check()
+                val requested = options.timesMs[index]
+                val future = extractor.getFrame(requested.toLong())
+                val hook = job.control.onCancel { future.cancel(true) }
+                val frame =
+                  try {
+                    suspendCancellableCoroutine<FrameExtractor.Frame> { c ->
+                      future.addListener({
+                        runCatching {
+                          future.get()
+                        }.onSuccess {
+                          if (c.isActive) {
+                            c.resume(
+                              it,
+                            )
+                          }
+                        }.onFailure { if (c.isActive) c.resumeWithException(it) }
+                      }, MoreExecutors.directExecutor())
+                      c.invokeOnCancellation { future.cancel(true) }
+                    }
+                  } finally {
+                    hook.close()
                   }
-                } finally {
-                  hook.close()
-                }
-              // Media3 may return this bitmap again for a deduplicated seek; it owns recycling.
-              run {
-                val output = job.output("jpg")
-                output.outputStream().use {
-                  check(
-                    frame.bitmap.compress(
-                      Bitmap.CompressFormat.JPEG,
-                      (
-                        quality *
-                          100
-                      ).roundToInt(),
-                      it,
-                    ),
-                  )
-                }
-                results[index] =
-                  ThumbnailResult(
-                    output.path,
-                    requested,
-                    frame.presentationTimeMs.toDouble(),
-                    w.toDouble(),
-                    h.toDouble(),
-                  )
-                if (columns != null) {
-                  val x = index % columns * w
-                  val y = index / columns * h
-                  canvas!!.drawBitmap(
-                    frame.bitmap,
-                    null,
-                    android.graphics.Rect(x, y, x + w, y + h),
-                    Paint(Paint.FILTER_BITMAP_FLAG),
-                  )
-                  cells[index] =
-                    StoryboardCell(
-                      index.toDouble(),
-                      x.toDouble(),
-                      y.toDouble(),
+                // Media3 may return this bitmap again for a deduplicated seek; it owns recycling.
+                run {
+                  val output = job.output("jpg")
+                  output.outputStream().use {
+                    check(
+                      frame.bitmap.compress(
+                        Bitmap.CompressFormat.JPEG,
+                        (
+                          quality *
+                            100
+                        ).roundToInt(),
+                        it,
+                      ),
+                    )
+                  }
+                  results[index] =
+                    ThumbnailResult(
+                      output.path,
+                      requested,
+                      frame.presentationTimeMs.toDouble(),
                       w.toDouble(),
                       h.toDouble(),
-                      frame.presentationTimeMs.toDouble(),
                     )
+                  if (columns != null) {
+                    val x = index % columns * w
+                    val y = index / columns * h
+                    canvas!!.drawBitmap(
+                      frame.bitmap,
+                      null,
+                      android.graphics.Rect(x, y, x + w, y + h),
+                      Paint(Paint.FILTER_BITMAP_FLAG),
+                    )
+                    cells[index] =
+                      StoryboardCell(
+                        index.toDouble(),
+                        x.toDouble(),
+                        y.toDouble(),
+                        w.toDouble(),
+                        h.toDouble(),
+                        frame.presentationTimeMs.toDouble(),
+                      )
+                  }
                 }
+                job.control.emit(ExportStage.PROCESSING, (results.count { it != null }).toDouble() / results.size)
               }
-              job.control.emit(ExportStage.PROCESSING, (results.count { it != null }).toDouble() / results.size)
-            }
-            val board =
-              sprite?.let { bitmap ->
-                val output = job.output("jpg")
-                output.outputStream().use {
-                  check(
-                    bitmap.compress(
-                      Bitmap.CompressFormat.JPEG,
-                      (
-                        quality *
-                          100
-                      ).roundToInt(),
-                      it,
-                    ),
+              val board =
+                sprite?.let { bitmap ->
+                  val output = job.output("jpg")
+                  output.outputStream().use {
+                    check(
+                      bitmap.compress(
+                        Bitmap.CompressFormat.JPEG,
+                        (
+                          quality *
+                            100
+                        ).roundToInt(),
+                        it,
+                      ),
+                    )
+                  }
+                  StoryboardResult(
+                    output.path,
+                    bitmap.width.toDouble(),
+                    bitmap.height.toDouble(),
+                    cells.map { requireNotNull(it) }.toTypedArray(),
                   )
                 }
-                StoryboardResult(
-                  output.path,
-                  bitmap.width.toDouble(),
-                  bitmap.height.toDouble(),
-                  cells.map { requireNotNull(it) }.toTypedArray(),
-                )
-              }
-            val frames = results.map { requireNotNull(it) }
-            val mapping = job.commitPaths(frames.map { it.outputUri } + listOfNotNull(board?.outputUri))
-            ThumbnailBatchResult(
-              frames
-                .map {
-                  it.copy(outputUri = mapping.getValue(it.outputUri))
-                }.toTypedArray(),
-              board?.copy(outputUri = mapping.getValue(board.outputUri)),
-            )
-          } finally {
-            extractor.close()
-            sprite?.recycle()
+              val frames = results.map { requireNotNull(it) }
+              val mapping = job.commitPaths(frames.map { it.outputUri } + listOfNotNull(board?.outputUri))
+              ThumbnailBatchResult(
+                frames
+                  .map {
+                    it.copy(outputUri = mapping.getValue(it.outputUri))
+                  }.toTypedArray(),
+                board?.copy(outputUri = mapping.getValue(board.outputUri)),
+              )
+            } finally {
+              extractor.close()
+              sprite?.recycle()
+            }
           }
         }
       }

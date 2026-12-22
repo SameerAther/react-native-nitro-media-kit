@@ -100,6 +100,29 @@ class ExportPlannerTest {
     assertTrue(plan.bitrateKbps >= 40_000)
   }
 
+  @Test fun presetsStayWithinTheSourceBitrate() {
+    fun compact(
+      kbps: Double?,
+      mime: String = "video/avc",
+    ) = source.copy(width = 1920, height = 1080, fps = 30.0, bitrateKbps = kbps, mime = mime)
+
+    val balanced = options(CompressionPreset.BALANCED)
+    for (preset in CompressionPreset.entries.filter { it != CompressionPreset.PRESERVE }) {
+      assertTrue("$preset", ExportPlanner.plan(compact(1605.0), options(preset)).bitrateKbps <= 1605)
+    }
+    assertEquals(5288, ExportPlanner.plan(compact(null), balanced).bitrateKbps)
+    assertEquals(5288, ExportPlanner.plan(compact(40_000.0), balanced).bitrateKbps)
+    assertEquals(300, ExportPlanner.plan(compact(80.0), balanced).bitrateKbps)
+    // Mixed content has no single source bitrate.
+    assertEquals(5288, ExportPlanner.plan(compact(1605.0), balanced, forceEncode = true).bitrateKbps)
+    assertEquals(2000, ExportPlanner.plan(compact(1000.0), balanced.copy(speed = 2.0)).bitrateKbps)
+    val h264 = options(CompressionPreset.BALANCED, video(codec = VideoCodec.H264))
+    assertEquals(2000, ExportPlanner.plan(compact(1300.0, "video/hevc"), h264).bitrateKbps)
+    val enlarged =
+      options(CompressionPreset.HIGH).copy(geometry = VideoGeometry(null, null, null, null, 3840.0, 2160.0, null))
+    assertEquals(4000, ExportPlanner.plan(compact(1000.0), enlarged).bitrateKbps)
+  }
+
   private fun rejects(body: () -> Unit) {
     try {
       body()

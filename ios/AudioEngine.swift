@@ -16,7 +16,7 @@ extension NitroMediaKit {
         options.trim.map { segmentRange($0) } ?? CMTimeRange(start: .zero, duration: available)
       guard range.start >= .zero, range.duration > .zero, CMTimeRangeGetEnd(range) <= available
       else { throw MediaJob.error("Invalid audio trim range.") }
-      let kbps = try ExportPlanner.finite(
+      let requestedKbps = try ExportPlanner.finite(
         options.bitrateKbps ?? 192, min: 32, max: 512, name: "bitrateKbps")
       let composition = AVMutableComposition()
       let audio = composition.addMutableTrack(
@@ -32,7 +32,8 @@ extension NitroMediaKit {
         CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee
       }
       let channels = Int(stream?.mChannelsPerFrame ?? 2)
-      let rate = stream?.mSampleRate ?? 48_000
+      let rate = AudioEncoding.sampleRate(stream?.mSampleRate ?? 48_000)
+      let kbps = AudioEncoding.bitrateKbps(requestedKbps, sampleRate: rate, channels: channels)
       var readSettings: [String: Any] = [
         AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
         AVNumberOfChannelsKey: channels, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
@@ -51,6 +52,24 @@ extension NitroMediaKit {
         let data = Data(bytes: layout, count: size)
         readSettings[AVChannelLayoutKey] = data
         writeSettings[AVChannelLayoutKey] = data
+      }
+      var copied: URL?
+      if options.bitrateKbps == nil, let format = descriptions.first,
+        try await StreamCopy.canCopyAudio(track, range: range)
+      {
+        let target = try job.output("m4a")
+        do {
+          try await copyAudio(
+            from: composition, track: audio, format: format, duration: range.duration, to: target)
+          copied = target
+        } catch {
+          // Damaged or unusual packets can still be decoded and encoded.
+          try job.control.check()
+        }
+      }
+      if let copied {
+        return try await audioResult(
+          job, output: copied, channels: channels, sampleRate: stream?.mSampleRate ?? rate)
       }
       let output = try job.output("m4a")
       try await withMediaEncoder {
@@ -82,14 +101,21 @@ extension NitroMediaKit {
           duration: range.duration.seconds)
         finished = true
       }
-      let bytes = fileSizeBytes(atPath: output.path) ?? 0
-      let actual = try await AVURLAsset(url: output).load(.duration).seconds * 1000
-      let mapping = try job.commitPaths([output.path])
-      return AudioExportResult(
-        outputUri: mapping[output.path]!, durationMs: actual, sizeBytes: bytes,
-        channels: Double(channels), sampleRate: rate, codec: "audio/mp4a-latm")
+      return try await audioResult(job, output: output, channels: channels, sampleRate: rate)
     }
   }
+
+  private func audioResult(_ job: MediaJob, output: URL, channels: Int, sampleRate: Double)
+    async throws -> AudioExportResult
+  {
+    let bytes = fileSizeBytes(atPath: output.path) ?? 0
+    let actual = try await AVURLAsset(url: output).load(.duration).seconds * 1000
+    let mapping = try job.commitPaths([output.path])
+    return AudioExportResult(
+      outputUri: mapping[output.path]!, durationMs: actual, sizeBytes: bytes,
+      channels: Double(channels), sampleRate: sampleRate, codec: "audio/mp4a-latm")
+  }
+
   func audioMix(composition: AVMutableComposition, options: ExportVideoOptions, durationMs: Double)
     async throws -> AVAudioMix?
   {

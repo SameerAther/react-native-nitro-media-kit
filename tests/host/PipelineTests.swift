@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 @main struct PipelineHostTests {
@@ -88,6 +89,79 @@ import Foundation
       _ = try ExportPlanner.plan(
         depthSDR, options: ExportVideoOptions(video: CompressVideoOptions(codec: .h264)))
     }
+    func compact(mime: String = "video/avc", kbps: Double?, rate: Double = 48000) -> VideoSource {
+      VideoSource(
+        width: 1920, height: 1080, fps: 30, durationMs: 10000, sizeBytes: 2_000_000,
+        audioTracks: 1, extensionName: "mp4", mime: mime, hdr: false, bitDepth: 8,
+        bitrateKbps: kbps, audioChannels: 1, audioSampleRate: rate, colorPrimaries: nil,
+        colorTransfer: nil, colorMatrix: nil)
+    }
+    for preset in [CompressionPreset.auto, .high, .balanced, .small] {
+      let small = try ExportPlanner.plan(
+        compact(kbps: 1605), options: ExportVideoOptions(preset: preset))
+      precondition(small.bitrateKbps <= 1605, "Presets must not exceed the source bitrate")
+    }
+    let balanced = ExportVideoOptions(preset: .balanced)
+    let unknown = try ExportPlanner.plan(compact(kbps: nil), options: balanced).bitrateKbps
+    let rich = try ExportPlanner.plan(compact(kbps: 40000), options: balanced).bitrateKbps
+    precondition(unknown == 5288 && rich == 5288)
+    let floor = try ExportPlanner.plan(compact(kbps: 80), options: balanced).bitrateKbps
+    precondition(floor == 300)
+    let timeline = try ExportPlanner.plan(
+      compact(kbps: 1605), options: balanced, forceEncode: true)
+    precondition(timeline.bitrateKbps == 5288, "Mixed content has no single source bitrate")
+    let fast = try ExportPlanner.plan(
+      compact(kbps: 1000), options: ExportVideoOptions(speed: 2, preset: .balanced))
+    precondition(fast.bitrateKbps == 2000)
+    let compatible = try ExportPlanner.plan(
+      compact(mime: "video/hevc", kbps: 1300),
+      options: ExportVideoOptions(preset: .balanced, video: CompressVideoOptions(codec: .h264)))
+    precondition(compatible.bitrateKbps == 2000)
+    let enlarged = try ExportPlanner.plan(
+      compact(kbps: 1000),
+      options: ExportVideoOptions(
+        geometry: VideoGeometry(width: 3840, height: 2160), preset: .high))
+    precondition(enlarged.bitrateKbps == 4000)
+
+    // The table must stay inside what the system encoder reports for each format.
+    let layouts: [(Int, AudioChannelLayoutTag)] = [
+      (1, kAudioChannelLayoutTag_Mono), (2, kAudioChannelLayoutTag_Stereo),
+      (3, kAudioChannelLayoutTag_AAC_3_0), (4, kAudioChannelLayoutTag_AAC_4_0),
+      (5, kAudioChannelLayoutTag_AAC_5_0), (6, kAudioChannelLayoutTag_AAC_5_1),
+      (8, kAudioChannelLayoutTag_AAC_7_1),
+    ]
+    for rate in [8000.0, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000] {
+      precondition(AudioEncoding.sampleRate(rate) == rate)
+      for (channels, tag) in layouts {
+        var stream = AudioStreamBasicDescription()
+        stream.mSampleRate = rate
+        stream.mFormatID = kAudioFormatMPEG4AAC
+        stream.mChannelsPerFrame = UInt32(channels)
+        stream.mFramesPerPacket = 1024
+        let layout = AVAudioChannelLayout(layoutTag: tag)!
+        let pcm = AVAudioFormat(
+          commonFormat: .pcmFormatFloat32, sampleRate: rate, interleaved: true,
+          channelLayout: layout)
+        let aac = AVAudioFormat(streamDescription: &stream, channelLayout: layout)!
+        let supported = AVAudioConverter(from: pcm, to: aac)!.applicableEncodeBitRates!
+          .map { $0.doubleValue / 1000 }
+        for requested in [32.0, 192, 384, 512] {
+          let used = AudioEncoding.bitrateKbps(requested, sampleRate: rate, channels: channels)
+          precondition(
+            used >= supported.min()! && used <= supported.max()!,
+            "\(used) kbps is unsupported at \(rate) Hz with \(channels) channels")
+        }
+      }
+    }
+    precondition(AudioEncoding.sampleRate(96000) == 48000)
+    precondition(AudioEncoding.sampleRate(88200) == 44100)
+    precondition(AudioEncoding.sampleRate(37800) == 44100)
+    precondition(AudioEncoding.sampleRate(0) == 48000)
+    precondition(AudioEncoding.bitrateKbps(192, sampleRate: 48000, channels: 2) == 192)
+    let voice = try ExportPlanner.plan(compact(kbps: nil, rate: 16000), options: balanced)
+    precondition(abs(voice.estimatedSizeBytes - (5287.68 + 48) * 10000 / 8 / 0.97) < 1)
+    print("Swift encoding budgets: source bitrate ceiling and AAC encoder limits passed")
+
     let crop = VideoGeometry(
       crop: CropRect(x: 200, y: 0, width: 1080, height: 1080), rotation: 90, width: 720,
       height: 1280, fit: .cover)
@@ -251,5 +325,6 @@ import Foundation
     )
     print(
       "Swift job controls: cancellation, sealing, deadline, validation and permit recovery passed")
+    try await MediaCopyTests.run()
   }
 }

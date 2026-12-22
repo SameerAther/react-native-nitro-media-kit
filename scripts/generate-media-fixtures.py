@@ -61,6 +61,35 @@ def main():
         '1',
         DEST / 'photo.png',
     )
+    # Noise keeps encoders at their bitrate budget; 16 kHz mono matches voice recordings.
+    ffmpeg(
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc2=s=1280x720:r=30:d=3,noise=alls=10:allf=t:all_seed=1',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=330:duration=3:sample_rate=16000',
+        '-c:v',
+        'libx264',
+        '-b:v',
+        '700k',
+        '-maxrate',
+        '700k',
+        '-bufsize',
+        '700k',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '32k',
+        '-ac',
+        '1',
+        '-shortest',
+        DEST / 'voice-low-bitrate.mp4',
+    )
     with tempfile.TemporaryDirectory() as directory:
         raw = Path(directory) / 'motion.rgb'
         # Top-left stays black. Lower half contains motion and a six-bit frame counter.
@@ -218,7 +247,7 @@ def main():
                 DEST / f'hdr-{name}.mp4',
             )
     print(
-        'Generated motion, VFR, fractional FPS, delayed mono audio, HLG and PQ fixtures.'
+        'Generated motion, VFR, fractional FPS, delayed mono audio, low-bitrate voice, HLG and PQ fixtures.'
     )
 
 

@@ -135,8 +135,10 @@ enum EditingValidation {
       try color(subtitles.color)
       _ = try cues(subtitles, duration: duration)
     }
-    guard options.copyPolicy != .requireCopy || options.trim == nil || options.trimMode == .keyframe
-    else { throw MediaJob.error("Stream-copy trimming requires keyframe mode.") }
+    guard
+      options.copyPolicy != .requireCopy || options.trim == nil || options.trimMode == .keyframe
+        || options.trimMode == .exactCopy
+    else { throw MediaJob.error("Stream-copy trimming requires keyframe or exact-copy mode.") }
   }
   static func cues(_ options: SubtitleOptions, duration: Double) throws -> [SubtitleCue] {
     guard options.content.utf8.count <= 1_048_576 else {

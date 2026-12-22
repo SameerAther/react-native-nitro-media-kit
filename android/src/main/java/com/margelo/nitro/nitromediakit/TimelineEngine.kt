@@ -23,7 +23,7 @@ internal object TimelineEngine {
     job: MediaJob,
     clips: Array<TimelineClip>,
     options: ExportVideoOptions,
-  ): MediaInfoResult = NitroMediaKit.imagePermits.withPermit { exportOwned(kit, context, job, clips, options) }
+  ): MediaInfoResult = NitroMediaKit.exportPermits.withPermit { exportOwned(kit, context, job, clips, options) }
 
   private suspend fun exportOwned(
     kit: NitroMediaKit,

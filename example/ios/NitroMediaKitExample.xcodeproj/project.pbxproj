@@ -13,6 +13,7 @@
 		761780ED2CA45674006654EE /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 761780EC2CA45674006654EE /* AppDelegate.swift */; };
 		81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */; };
 		9C4F6CA940B464C7BDBA69BC /* portrait.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = 51D04954D9C1F7662F904982 /* portrait.mp4 */; };
+		7D1E5A3C92B84F06A1C3E5D7 /* voice-low-bitrate.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = 3B8F2C6E15A94D70B2D4F6E8 /* voice-low-bitrate.mp4 */; };
 		B7A230AFBFCDE29A00F088C3 /* libPods-NitroMediaKitTests.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 1D5FE256AE983A3D375FC24C /* libPods-NitroMediaKitTests.a */; };
 		C2D2580D54556357F5EE7DEC /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7EAB7D975557F71661EFDEBF /* Foundation.framework */; };
 		D59D67924DBC533BB75AFEC9 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB81A68108700A75B9A /* PrivacyInfo.xcprivacy */; };
@@ -47,6 +48,7 @@
 		3B4392A12AC88292D35C810B /* Pods-NitroMediaKitExample.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-NitroMediaKitExample.debug.xcconfig"; path = "Target Support Files/Pods-NitroMediaKitExample/Pods-NitroMediaKitExample.debug.xcconfig"; sourceTree = "<group>"; };
 		506B41C2B89A9B87D27624F4 /* Pods-NitroMediaKitTests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-NitroMediaKitTests.debug.xcconfig"; path = "Target Support Files/Pods-NitroMediaKitTests/Pods-NitroMediaKitTests.debug.xcconfig"; sourceTree = "<group>"; };
 		51D04954D9C1F7662F904982 /* portrait.mp4 */ = {isa = PBXFileReference; includeInIndex = 1; path = portrait.mp4; sourceTree = "<group>"; };
+		3B8F2C6E15A94D70B2D4F6E8 /* voice-low-bitrate.mp4 */ = {isa = PBXFileReference; includeInIndex = 1; path = "voice-low-bitrate.mp4"; sourceTree = "<group>"; };
 		5709B34CF0A7D63546082F79 /* Pods-NitroMediaKitExample.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-NitroMediaKitExample.release.xcconfig"; path = "Target Support Files/Pods-NitroMediaKitExample/Pods-NitroMediaKitExample.release.xcconfig"; sourceTree = "<group>"; };
 		5DCACB8F33CDC322A6C60F78 /* libPods-NitroMediaKitExample.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = "libPods-NitroMediaKitExample.a"; sourceTree = BUILT_PRODUCTS_DIR; };
 		761780EC2CA45674006654EE /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppDelegate.swift; path = NitroMediaKitExample/AppDelegate.swift; sourceTree = "<group>"; };
@@ -130,6 +132,7 @@
 				3FF3A2F4BD812EFB127A7EEC /* motion-vfr.mp4 */,
 				1A4F24AE5548A5167B491787 /* motion.mp4 */,
 				51D04954D9C1F7662F904982 /* portrait.mp4 */,
+				3B8F2C6E15A94D70B2D4F6E8 /* voice-low-bitrate.mp4 */,
 				D9E7BBED548ACF591528AD89 /* photo.png */,
 			);
 			name = "Test Fixtures";
@@ -287,6 +290,7 @@
 				D74133BAB853738901116CA1 /* motion-vfr.mp4 in Resources */,
 				77027F3CEBAF4525301241C8 /* motion.mp4 in Resources */,
 				9C4F6CA940B464C7BDBA69BC /* portrait.mp4 in Resources */,
+				7D1E5A3C92B84F06A1C3E5D7 /* voice-low-bitrate.mp4 in Resources */,
 				F950CBC802D603401C559CB1 /* photo.png in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

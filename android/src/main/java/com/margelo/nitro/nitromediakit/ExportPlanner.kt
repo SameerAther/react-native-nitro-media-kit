@@ -124,15 +124,20 @@ internal object ExportPlanner {
         CompressionPreset.SMALL -> 0.065
       } * if (mime == "video/hevc") 0.65 else 1.0
     val estimatedRate = (width.toDouble() * height * fps * bpp / 1000).coerceIn(300.0, 160_000.0)
-    var bitrate =
-      video?.videoBitrateKbps?.also { finite(it, 300.0, 160_000.0, "videoBitrateKbps") }
-        ?: if (preset ==
-          CompressionPreset.PRESERVE
-        ) {
-          maxOf(estimatedRate, source.bitrateKbps ?: 0.0).coerceAtMost(160_000.0)
-        } else {
-          estimatedRate
-        }
+    val budget =
+      if (preset == CompressionPreset.PRESERVE) {
+        maxOf(estimatedRate, source.bitrateKbps ?: 0.0).coerceAtMost(160_000.0)
+      } else if (forceEncode || source.bitrateKbps == null) {
+        estimatedRate
+      } else {
+        // Re-encoding cannot add detail, so stay within the source's own bitrate. Speed packs the
+        // same frames into less time, a larger canvas needs more bits, and H.264 needs more than the
+        // newer codecs. Merges and timelines are exempt: no single source describes their content.
+        val enlargement = maxOf(1.0, width.toDouble() * height / (source.width.toDouble() * source.height))
+        val codecCost = if (mime == "video/avc" && source.mime != "video/avc") 1 / 0.65 else 1.0
+        min(estimatedRate, maxOf(300.0, source.bitrateKbps * speed * enlargement * codecCost))
+      }
+    var bitrate = video?.videoBitrateKbps?.also { finite(it, 300.0, 160_000.0, "videoBitrateKbps") } ?: budget
     val audioRate = if (source.audioTracks > 0 && audio != AudioPolicy.MUTE) audioKbps else 0.0
     video?.targetSizeBytes?.let { bytes ->
       finite(bytes, 1024.0, 68_719_476_736.0, "targetSizeBytes")
@@ -143,7 +148,12 @@ internal object ExportPlanner {
     val copy =
       !forceEncode &&
         options.copyPolicy != CopyPolicy.ENCODE &&
-        (options.trim == null || options.trimMode == TrimMode.KEYFRAME) &&
+        (
+          options.trim == null ||
+            options.trimMode == TrimMode.KEYFRAME ||
+            // Media3 trims with an edit list only while the export has a single audio source.
+            (options.trimMode == TrimMode.EXACT_COPY && options.audioEdit == null)
+        ) &&
         options.geometry == null &&
         options.overlays.isNullOrEmpty() &&
         options.subtitles == null &&

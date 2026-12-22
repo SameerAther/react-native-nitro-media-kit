@@ -5,6 +5,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import java.io.File
 import java.nio.ByteBuffer
+import kotlin.math.roundToLong
 
 internal object StreamCopy {
   fun keyframeRange(
@@ -29,9 +30,9 @@ internal object StreamCopy {
         }
           ?: error("No video track.")
       extractor.selectTrack(index)
-      extractor.seekTo((range.startMs * 1000).toLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+      extractor.seekTo((range.startMs * 1000).roundToLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
       val start = maxOf(0.0, extractor.sampleTime / 1000.0)
-      extractor.seekTo((range.endMs * 1000).toLong(), MediaExtractor.SEEK_TO_NEXT_SYNC)
+      extractor.seekTo((range.endMs * 1000).roundToLong(), MediaExtractor.SEEK_TO_NEXT_SYNC)
       val next = extractor.sampleTime / 1000.0
       val end = if (next >= range.endMs && next > start) minOf(durationMs, next) else durationMs
       return VideoSegment(start, end)
@@ -39,6 +40,59 @@ internal object StreamCopy {
       extractor.release()
     }
   }
+
+  /** Players expect one decoder configuration per track, so clips join only when theirs match. */
+  fun canJoin(files: List<File>): Boolean {
+    val first = joinSignature(files.first()) ?: return false
+    return files.drop(1).all { joinSignature(it) == first }
+  }
+
+  /** Everything a decoder is configured with, or null when frames before the clip's start are hidden. */
+  private fun joinSignature(file: File): List<Any?>? {
+    val extractor = MediaExtractor()
+    try {
+      extractor.setDataSource(file.path)
+      val index =
+        (0 until extractor.trackCount).firstOrNull {
+          extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+        } ?: return null
+      extractor.selectTrack(index)
+      if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC == 0) return null
+      val times = mutableListOf<Long>()
+      while (times.size < 32 && extractor.sampleTime != -1L) {
+        times.add(extractor.sampleTime)
+        if (!extractor.advance()) break
+      }
+      if (!startsVisibly(times)) return null
+      val format = extractor.getTrackFormat(index)
+      val numbers =
+        listOf(
+          MediaFormat.KEY_WIDTH,
+          MediaFormat.KEY_HEIGHT,
+          MediaFormat.KEY_ROTATION,
+          MediaFormat.KEY_PROFILE,
+          MediaFormat.KEY_COLOR_STANDARD,
+          MediaFormat.KEY_COLOR_TRANSFER,
+          MediaFormat.KEY_COLOR_RANGE,
+          "sar-width",
+          "sar-height",
+        ).map { if (format.containsKey(it)) format.getInteger(it) else null }
+      val buffers =
+        listOf("csd-0", "csd-1", "csd-2", MediaFormat.KEY_HDR_STATIC_INFO).map { key ->
+          if (format.containsKey(key)) format.getByteBuffer(key)?.duplicate()?.apply { rewind() } else null
+        }
+      return listOf(format.getString(MediaFormat.KEY_MIME)) + numbers + buffers
+    } finally {
+      extractor.release()
+    }
+  }
+
+  /** Frames hidden by an edit list precede the first visible one or share its time. */
+  fun startsVisibly(times: List<Long>): Boolean =
+    times.isNotEmpty() &&
+      times.first() in -1000L..1000L &&
+      times.first() == times.min() &&
+      times.distinct().size == times.size
 
   fun remux(
     input: File,
@@ -75,8 +129,8 @@ internal object StreamCopy {
       if (video) muxer.setOrientationHint(rotation)
       muxer.start()
       started = true
-      val startUs = ((range?.startMs ?: 0.0) * 1000).toLong()
-      val endUs = range?.endMs?.times(1000)?.toLong() ?: Long.MAX_VALUE
+      val startUs = ((range?.startMs ?: 0.0) * 1000).roundToLong()
+      val endUs = range?.endMs?.times(1000)?.roundToLong() ?: Long.MAX_VALUE
       val metadata = android.media.MediaCodec.BufferInfo()
       // Copy each compressed stream without retaining an unbounded packet queue.
       for (index in indices) {

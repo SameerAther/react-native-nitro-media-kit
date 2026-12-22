@@ -13,10 +13,54 @@ struct VideoPlan {
   let width: Int, height: Int
   let fps: Double, timing: FrameRatePolicy
   let mime: String, color: ColorPolicy
-  let bitrateKbps: Int, audioBitrateKbps: Int
+  let bitrateKbps: Int
+  /// Requested rate. The encoder applies `AudioEncoding` limits once the actual track is known.
+  let audioBitrateKbps: Int
   let audio: AudioPolicy
   let durationMs: Double, estimatedSizeBytes: Double
   let canCopy: Bool
+}
+
+/// What Apple's AAC-LC encoder accepts. Settings outside these limits fail only once writing starts.
+enum AudioEncoding {
+  private struct Limits {
+    let sampleRate: Double
+    let mono: ClosedRange<Double>, stereo: ClosedRange<Double>
+    /// Per channel; valid for every 3–8 channel AAC layout.
+    let surround: ClosedRange<Double>
+  }
+  private static let limits = [
+    Limits(sampleRate: 8000, mono: 8...24, stereo: 16...48, surround: 8...18),
+    Limits(sampleRate: 11025, mono: 8...32, stereo: 16...64, surround: 14...26),
+    Limits(sampleRate: 12000, mono: 12...32, stereo: 24...64, surround: 14...26),
+    Limits(sampleRate: 16000, mono: 12...48, stereo: 24...96, surround: 14...37),
+    Limits(sampleRate: 22050, mono: 16...64, stereo: 32...128, surround: 16...53),
+    Limits(sampleRate: 24000, mono: 16...64, stereo: 32...128, surround: 16...53),
+    Limits(sampleRate: 32000, mono: 24...96, stereo: 48...192, surround: 26...74),
+    Limits(sampleRate: 44100, mono: 32...256, stereo: 64...320, surround: 32...120),
+    Limits(sampleRate: 48000, mono: 32...256, stereo: 64...320, surround: 32...120),
+  ]
+
+  /// The source rate when encodable, otherwise the nearest rate that keeps its bandwidth up to 48 kHz.
+  static func sampleRate(_ source: Double) -> Double {
+    guard source.isFinite, source > 0 else { return 48_000 }
+    if let match = limits.first(where: { $0.sampleRate >= source }) { return match.sampleRate }
+    return source.truncatingRemainder(dividingBy: 44_100) == 0 ? 44_100 : 48_000
+  }
+
+  static func bitrateKbps(_ requested: Double, sampleRate source: Double, channels: Int) -> Double {
+    let rate = sampleRate(source)
+    let limit = limits.first { $0.sampleRate == rate }!
+    let range: ClosedRange<Double>
+    switch channels {
+    case 1: range = limit.mono
+    case 3...:
+      let count = Double(channels)
+      range = limit.surround.lowerBound * count...limit.surround.upperBound * count
+    default: range = limit.stereo
+    }
+    return min(range.upperBound, max(range.lowerBound, requested))
+  }
 }
 
 enum ExportPlanner {
@@ -105,11 +149,26 @@ enum ExportPlanner {
     let estimate = min(
       160_000,
       max(300, Double(width * height) * fps * bpp * (mime == "video/hevc" ? 0.65 : 1) / 1000))
+    var budget = estimate
+    if preset == .preserve {
+      budget = min(160_000, max(estimate, source.bitrateKbps ?? 0))
+    } else if !forceEncode, let sourceKbps = source.bitrateKbps {
+      // Re-encoding cannot add detail, so stay within the source's own bitrate. Speed packs the
+      // same frames into less time, a larger canvas needs more bits, and H.264 needs more than the
+      // newer codecs. Merges and timelines are exempt: no single source describes their content.
+      let enlargement = max(1, Double(width * height) / (source.width * source.height))
+      let codecCost = mime == "video/avc" && source.mime != "video/avc" ? 1 / 0.65 : 1
+      budget = min(estimate, max(300, sourceKbps * speed * enlargement * codecCost))
+    }
     var bitrate =
       try video?.videoBitrateKbps.map {
         try finite($0, min: 300, max: 160_000, name: "videoBitrateKbps")
-      } ?? (preset == .preserve ? min(160_000, max(estimate, source.bitrateKbps ?? 0)) : estimate)
-    let audioRate = source.audioTracks > 0 && audio != .mute ? audioKbps : 0
+      } ?? budget
+    let audioRate =
+      source.audioTracks > 0 && audio != .mute
+      ? AudioEncoding.bitrateKbps(
+        audioKbps, sampleRate: source.audioSampleRate,
+        channels: audio == .stereo ? 2 : source.audioChannels) : 0
     if let bytes = video?.targetSizeBytes {
       _ = try finite(bytes, min: 1024, max: 68_719_476_736, name: "targetSizeBytes")
       guard video?.videoBitrateKbps == nil else {
@@ -120,7 +179,8 @@ enum ExportPlanner {
     }
     let copy =
       !forceEncode && options.copyPolicy != .encode
-      && (options.trim == nil || options.trimMode == .keyframe) && options.geometry == nil
+      && (options.trim == nil || options.trimMode == .keyframe || options.trimMode == .exactCopy)
+      && options.geometry == nil
       && options.overlays?.isEmpty != false && options.subtitles == nil && speed == 1
       && options.watermark == nil && Double(width) == source.width
       && Double(height) == source.height && timing == .preserve && mime == source.mime

@@ -43,6 +43,19 @@ class EditingPlanTest {
     assertFalse(ExportPlanner.plan(source, basicOptions().copy(copyPolicy = CopyPolicy.ENCODE)).canCopy)
   }
 
+  @Test fun exactCopyTrimsCopyAloneAndEncodeWithOtherEdits() {
+    val exact =
+      basicOptions().copy(trimMode = TrimMode.EXACT_COPY, trim = VideoSegment(1234.0, 5678.0))
+    val plan = ExportPlanner.plan(source, exact)
+    assertTrue(plan.canCopy)
+    assertEquals(4444.0, plan.durationMs, 0.0)
+    assertTrue(ExportPlanner.plan(source, exact.copy(copyPolicy = CopyPolicy.REQUIRE_COPY)).canCopy)
+    assertFalse(ExportPlanner.plan(source, exact.copy(speed = 2.0)).canCopy)
+    rejects { ExportPlanner.plan(source, exact.copy(speed = 2.0, copyPolicy = CopyPolicy.REQUIRE_COPY)) }
+    val music = AudioEditOptions(null, 0.5, null, null, null, null, null, null)
+    assertFalse(ExportPlanner.plan(source, exact.copy(audioEdit = music)).canCopy)
+  }
+
   @Test fun subtitleParserHandlesVttSettingsCrLfAndOverlaps() {
     val vtt =
       SubtitleOptions(

@@ -40,12 +40,17 @@ extension NitroMediaKit {
           sizeBytes: fileSizeBytes(atPath: path), audioTracks: 0, videoTracks: 0)!, nil
       )
     }
+    return try await probePlayable(.local(path: path))
+  }
+  func probePlayable(_ input: MediaInput) async throws -> (
+    MediaType, MediaInfoMedia, VideoSource?
+  ) {
+    let asset = input.asset
     do {
-      let video = try await detectVideoInfo(atPath: path)
-      return (.video, videoMedia(video, path: path)!, video)
+      let video = try await detectVideoInfo(input)
+      return (.video, videoMedia(video, sizeBytes: input.sizeBytes, format: input.format)!, video)
     } catch {
       try MediaJob.current?.control.check()
-      let asset = AVURLAsset(url: URL(fileURLWithPath: path))
       guard try await asset.loadTracks(withMediaType: .video).isEmpty else { throw error }
       let tracks = try await asset.loadTracks(withMediaType: .audio)
       guard let track = tracks.first else { throw error }
@@ -56,8 +61,8 @@ extension NitroMediaKit {
         CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee
       }
       let media = buildMediaInfo(
-        durationMs: duration, format: URL(fileURLWithPath: path).pathExtension,
-        sizeBytes: fileSizeBytes(atPath: path), audioTracks: Double(tracks.count), videoTracks: 0,
+        durationMs: duration, format: input.format,
+        sizeBytes: input.sizeBytes, audioTracks: Double(tracks.count), videoTracks: 0,
         codec: "audio/\(stream?.mFormatID ?? 0)",
         audioChannels: Double(stream?.mChannelsPerFrame ?? 0), audioSampleRate: stream?.mSampleRate)!
       return (.audio, media, nil)
@@ -68,7 +73,14 @@ extension NitroMediaKit {
   }
   func planExport(uri: String, options: ExportVideoOptions) -> Promise<ExportPlan> {
     owned(limits: options.limits) { [self] job in
-      let plan = try await planLocal(path: job.resolve(uri), options: options)
+      let plan: ExportPlan
+      if options.trim != nil, options.trimMode == .keyframe {
+        plan = try await planLocal(path: job.resolve(uri), options: options)
+      } else {
+        // Only keyframe trims need the file itself.
+        let source = try await reading(uri) { try await self.detectVideoInfo($0) }
+        plan = try await planLocal(path: "", options: options, source: source)
+      }
       _ = try job.commitPaths([])
       return plan
     }
@@ -91,9 +103,13 @@ extension NitroMediaKit {
       reasons.append("Overlays require video encoding.")
     }
     if options.trim != nil {
-      reasons.append(
-        options.trimMode == .keyframe
-          ? "Trim expands to surrounding keyframes." : "Accurate trim requires video encoding.")
+      switch options.trimMode ?? .accurate {
+      case .keyframe: reasons.append("Trim expands to surrounding keyframes.")
+      case .exactCopy where p.canCopy:
+        reasons.append("Trim copies from the preceding keyframe and hides the extra frames.")
+      case .exactCopy: reasons.append("Other edits require encoding, so the trim is encoded too.")
+      case .accurate: reasons.append("Accurate trim requires video encoding.")
+      }
     }
     if (options.speed ?? 1) != 1 { reasons.append("Playback speed changes require encoding.") }
     if options.audioEdit != nil { reasons.append("Audio edits require audio encoding.") }
@@ -241,9 +257,13 @@ extension NitroMediaKit {
       guard !options.timesMs.isEmpty, options.timesMs.count <= 256 else {
         throw MediaJob.error("Request 1–256 thumbnails.")
       }
-      let path = try await job.resolve(uri)
+      let media: MediaInput
       let info: VideoSource
-      if let source { info = source } else { info = try await detectVideoInfo(atPath: path) }
+      if let source {
+        media = .local(path: try await job.resolve(uri)); info = source
+      } else {
+        (media, info) = try await reading(uri) { ($0, try await self.detectVideoInfo($0)) }
+      }
       guard options.timesMs.allSatisfy({ $0.isFinite && $0 >= 0 && $0 < info.durationMs }) else {
         throw MediaJob.error("Thumbnail timestamps must fit the video.")
       }
@@ -272,14 +292,24 @@ extension NitroMediaKit {
       }
       try await MediaWorkGate.images.acquire(job.control)
       defer { Task { await MediaWorkGate.images.release() } }
-      let generator = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: path)))
-      generator.appliesPreferredTrackTransform = true
-      generator.maximumSize = CGSize(width: w, height: h)
-      generator.requestedTimeToleranceBefore =
-        options.precision == .fast ? .positiveInfinity : .zero
-      generator.requestedTimeToleranceAfter = options.precision == .fast ? .positiveInfinity : .zero
-      let hook = job.control.onCancel { generator.cancelAllCGImageGeneration() }
-      defer { job.control.removeHook(hook) }
+      func makeGenerator(_ asset: AVAsset) -> AVAssetImageGenerator {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: w, height: h)
+        let tolerance: CMTime = options.precision == .fast ? .positiveInfinity : .zero
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
+        return generator
+      }
+      func capture(_ generator: AVAssetImageGenerator, at time: CMTime) async throws -> (
+        CGImage, CMTime
+      ) {
+        let hook = job.control.onCancel { generator.cancelAllCGImageGeneration() }
+        defer { job.control.removeHook(hook) }
+        return try await generator.image(at: time)
+      }
+      var generator = makeGenerator(media.asset)
+      var isRemote = media.isRemote
       let board: CGContext? = columns.flatMap { c in
         CGContext(
           data: nil, width: w * c, height: h * rows!, bitsPerComponent: 8, bytesPerRow: 0,
@@ -295,8 +325,18 @@ extension NitroMediaKit {
       {
         try job.control.check()
         let requested = options.timesMs[index]
-        let (image, actual) = try await generator.image(
-          at: CMTime(seconds: requested / 1000, preferredTimescale: 1_000_000))
+        let time = CMTime(seconds: requested / 1000, preferredTimescale: 1_000_000)
+        let image: CGImage
+        let actual: CMTime
+        do { (image, actual) = try await capture(generator, at: time) } catch {
+          try job.control.check()
+          guard isRemote else { throw error }
+          // The connection broke or the server stopped honoring ranges; finish from a full copy.
+          generator = makeGenerator(
+            AVURLAsset(url: URL(fileURLWithPath: try await job.resolve(uri))))
+          isRemote = false
+          (image, actual) = try await capture(generator, at: time)
+        }
         try autoreleasepool {
           let output = try job.output("jpg")
           guard let data = UIImage(cgImage: image).jpegData(compressionQuality: quality) else {
@@ -347,41 +387,7 @@ extension NitroMediaKit {
   func keyframeRange(path: String, range: VideoSegment, duration: Double) async throws
     -> VideoSegment
   {
-    guard range.startMs.isFinite, range.endMs.isFinite, range.startMs >= 0,
-      range.endMs > range.startMs, range.endMs <= duration
-    else { throw MediaJob.error("Invalid trim range.") }
-    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-    guard let track = try await asset.loadTracks(withMediaType: .video).first else {
-      throw MediaJob.error("No video track.")
-    }
-    let reader = try AVAssetReader(asset: asset)
-    let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-    output.alwaysCopiesSampleData = false
-    reader.add(output)
-    guard reader.startReading() else {
-      throw reader.error ?? MediaJob.error("Cannot read keyframes.")
-    }
-    defer { reader.cancelReading() }
-    var start = 0.0
-    var end = duration
-    while let sample = output.copyNextSampleBuffer() {
-      try MediaJob.current?.control.check()
-      let attachments =
-        CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
-        as? [[CFString: Any]]
-      let sync = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
-      if sync {
-        let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds * 1000
-        if time <= range.startMs { start = max(0, time) }
-        if time >= range.endMs {
-          end = min(duration, time)
-          break
-        }
-      }
-    }
-    if reader.status == .failed {
-      throw reader.error ?? MediaJob.error("Cannot inspect keyframes.")
-    }
-    return VideoSegment(startMs: start, endMs: end)
+    try await StreamCopy.keyframeRange(
+      asset: AVURLAsset(url: URL(fileURLWithPath: path)), range: range, duration: duration)
   }
 }

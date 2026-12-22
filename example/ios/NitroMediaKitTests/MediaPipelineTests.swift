@@ -161,6 +161,181 @@ final class MediaPipelineTests: XCTestCase {
     XCTAssertTrue(fileInfo.ok)
   }
 
+  func testCompressionStaysWithinSourceBitrate() async throws {
+    let source = try fixture("voice-low-bitrate")
+    let before = try await kit.getMediaInfo(inputUri: source).await()
+    let sourceKbps = try XCTUnwrap(before.media?.bitrateKbps)
+    for preset in [CompressionPreset.auto, .high, .balanced] {
+      let result = try await kit.compressMedia(
+        inputUri: source,
+        options: CompressMediaOptions(
+          preset: preset, preserveMetadata: nil, image: nil, video: nil)
+      ).await()
+      _ = try output(result)
+      // Rate control needs some room on a three-second clip.
+      XCTAssertLessThan(try XCTUnwrap(result.media?.bitrateKbps), sourceKbps * 1.25, "\(preset)")
+      XCTAssertEqual(result.media?.audioSampleRate, 16_000)
+    }
+  }
+
+  private func waveFile(rate: Double, channels: AVAudioChannelCount) throws -> String {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "\(UUID().uuidString).wav")
+    addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+    let file = try AVAudioFile(
+      forWriting: url,
+      settings: [
+        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
+        AVNumberOfChannelsKey: channels, AVLinearPCMBitDepthKey: 16,
+      ])
+    let frames = AVAudioFrameCount(rate)
+    let buffer = try XCTUnwrap(
+      AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames))
+    buffer.frameLength = frames
+    for channel in 0..<Int(channels) {
+      let samples = try XCTUnwrap(buffer.floatChannelData)[channel]
+      for frame in 0..<Int(frames) {
+        samples[frame] = Float(0.2 * sin(2 * Double.pi * 330 * Double(frame) / rate))
+      }
+    }
+    try file.write(from: buffer)
+    return url.path
+  }
+
+  func testAudioEncodingAcceptsEverySourceSampleRate() async throws {
+    let expectations: [(Double, AVAudioChannelCount, Double)] = [
+      (8_000, 1, 8_000), (16_000, 1, 16_000), (22_050, 2, 22_050), (44_100, 2, 44_100),
+      (88_200, 2, 44_100), (96_000, 2, 48_000),
+    ]
+    for (rate, channels, outputRate) in expectations {
+      let source = try waveFile(rate: rate, channels: channels)
+      for kbps in [nil, 32, 512] as [Double?] {
+        let audio = try await kit.extractAudio(
+          uri: source, options: ExtractAudioOptions(trackIndex: nil, trim: nil, bitrateKbps: kbps)
+        ).await()
+        generated.append(audio.outputUri)
+        XCTAssertEqual(audio.sampleRate, outputRate)
+        XCTAssertEqual(audio.channels, Double(channels))
+        XCTAssertEqual(audio.durationMs, 1000, accuracy: 150)
+      }
+      let normalized = try await kit.normalizeAudio(
+        uri: source,
+        options: NormalizeAudioOptions(
+          trackIndex: nil, trim: nil, limits: nil, targetLufs: nil, maxTruePeakDbtp: nil,
+          bitrateKbps: nil)
+      ).await()
+      generated.append(normalized.audio.outputUri)
+      XCTAssertEqual(normalized.audio.sampleRate, outputRate)
+    }
+  }
+
+  func testExactCopyTrimsHideExtraFramesWithoutEncoding() async throws {
+    let result = try await kit.exportVideo(
+      video: try fixture("landscape"),
+      options: ExportVideoOptions(
+        trim: VideoSegment(startMs: 500, endMs: 1500), trimMode: .exactCopy,
+        copyPolicy: .requireCopy, geometry: nil, overlays: nil, subtitles: nil, audioEdit: nil,
+        speed: nil, watermark: nil, watermarkOptions: nil, preset: nil, video: nil, audio: nil,
+        preserveMetadata: nil, limits: nil),
+      jobId: "exact-copy", onProgress: nil
+    ).await()
+    _ = try output(result)
+    XCTAssertEqual(result.diagnostics?.videoPath, .copied)
+    XCTAssertEqual(result.media?.durationMs ?? 0, 1000, accuracy: 60)
+  }
+
+  func testMatchingClipsJoinWithoutEncoding() async throws {
+    let clip = try fixture("landscape")
+    let joined = try await kit.mergeVideos(videos: [clip, clip]).await()
+    _ = try output(joined)
+    XCTAssertEqual(joined.media?.durationMs ?? 0, 4000, accuracy: 150)
+    if #available(iOS 16, *) { XCTAssertEqual(joined.diagnostics?.videoPath, .copied) }
+    let mixed = try await kit.mergeVideos(videos: [clip, try fixture("portrait")]).await()
+    _ = try output(mixed)
+    XCTAssertEqual(mixed.diagnostics?.videoPath, .encoded)
+  }
+
+  func testAacExtractionKeepsTheSourceBitrate() async throws {
+    let source = try fixture("voice-low-bitrate")
+    let trim = VideoSegment(startMs: 500, endMs: 2500)
+    let copied = try await kit.extractAudio(
+      uri: source, options: ExtractAudioOptions(trackIndex: nil, trim: trim, bitrateKbps: nil)
+    ).await()
+    generated.append(copied.outputUri)
+    let encoded = try await kit.extractAudio(
+      uri: source, options: ExtractAudioOptions(trackIndex: nil, trim: trim, bitrateKbps: 192)
+    ).await()
+    generated.append(encoded.outputUri)
+    XCTAssertEqual(copied.durationMs, 2000, accuracy: 70)
+    XCTAssertEqual(copied.sampleRate, 16_000)
+    XCTAssertLessThan(copied.sizeBytes, encoded.sizeBytes)
+  }
+
+  func testVideoExportEncodesLowRateAudioAndReportsAdjustedBitrate() async throws {
+    let source = try fixture("voice-low-bitrate")
+    let stereo = try await kit.exportVideo(
+      video: source, options: ExportVideoOptions(audio: .stereo), jobId: "low-rate-stereo",
+      onProgress: nil
+    ).await()
+    _ = try output(stereo)
+    XCTAssertEqual(stereo.media?.audioChannels, 2)
+    XCTAssertEqual(stereo.media?.audioSampleRate, 16_000)
+    XCTAssertFalse(stereo.warnings?.contains { $0.code == "AUDIO_BITRATE_ADJUSTED" } ?? false)
+    for (kbps, adjusted) in [(128.0, true), (40.0, false)] {
+      let result = try await kit.exportVideo(
+        video: source,
+        options: ExportVideoOptions(
+          video: CompressVideoOptions(
+            maxLongEdge: nil, maxFps: nil, videoBitrateKbps: nil, audioBitrateKbps: kbps,
+            keepAudio: nil, codec: nil, colorPolicy: nil, frameRatePolicy: nil,
+            targetSizeBytes: nil)),
+        jobId: "audio-bitrate-\(Int(kbps))", onProgress: nil
+      ).await()
+      _ = try output(result)
+      XCTAssertEqual(result.media?.audioTracks, 1)
+      XCTAssertEqual(
+        result.warnings?.contains { $0.code == "AUDIO_BITRATE_ADJUSTED" } ?? false, adjusted)
+    }
+  }
+
+  func testAutoImageFormatFollowsPixelsNotTheAlphaChannel() async throws {
+    let size = 301
+    for hasHole in [false, true] {
+      let context = try XCTUnwrap(
+        CGContext(
+          data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+          space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+      context.setFillColor(CGColor(red: 0.8, green: 0.2, blue: 0.1, alpha: 1))
+      context.fill(CGRect(x: 0, y: 0, width: size, height: size))
+      if hasHole { context.clear(CGRect(x: 290, y: 5, width: 4, height: 4)) }
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "\(UUID().uuidString).png")
+      addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+      let destination = try XCTUnwrap(
+        CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+      CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+      XCTAssertTrue(CGImageDestinationFinalize(destination))
+      let written = try XCTUnwrap(
+        CGImageSourceCreateWithURL(url as CFURL, nil).flatMap {
+          CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any]
+        })
+      XCTAssertEqual(
+        written[kCGImagePropertyHasAlpha] as? Bool, true, "Input needs an alpha channel")
+      // An uneven reduction must not turn opaque edges translucent.
+      for edge in [nil, 97] as [Double?] {
+        let result = try await kit.compressMedia(
+          inputUri: url.path,
+          options: CompressMediaOptions(
+            preset: nil, preserveMetadata: nil,
+            image: CompressImageOptions(format: nil, quality: nil, maxLongEdge: edge), video: nil)
+        ).await()
+        _ = try output(result)
+        XCTAssertEqual(result.media?.format, hasHole ? "png" : "jpg")
+      }
+    }
+  }
+
   func testInvalidRangesAndSafeDeletion() async throws {
     let source = try fixture("landscape")
     let result = try await kit.trimVideo(
