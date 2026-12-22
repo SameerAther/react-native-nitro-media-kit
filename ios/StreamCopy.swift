@@ -307,4 +307,13 @@ func copyAudio(
     reader: reader, writer: writer, pairs: [(packets, input)], duration: duration.seconds,
     endTime: duration)
   finished = true
+  // Losing the trim at the start would delay the audio by at least one packet. Callers encode then.
+  let stream = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee
+  let packet =
+    Double(max(1024, stream?.mFramesPerPacket ?? 0)) / max(8000, stream?.mSampleRate ?? 44_100)
+  let expected = min(CMTimeRangeGetEnd(try await track.load(.timeRange)), duration).seconds
+  let written = try await AVURLAsset(url: url).load(.duration).seconds
+  guard (written - expected).magnitude < packet else {
+    throw MediaJob.error("Copied audio lasts \(written) s instead of \(expected) s.")
+  }
 }
