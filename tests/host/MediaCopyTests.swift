@@ -200,7 +200,11 @@ enum MediaCopyTests {
     let late = try await delayed.loadTracks(withMediaType: .audio)[0]
     expect(try await !StreamCopy.canCopyAudio(late, range: range(0, 1)))
     expect(try await StreamCopy.canCopyAudio(late, range: range(0.5, 1)))
-    for (name, cut) in [("landscape", cut), ("voice-low-bitrate", range(0.7, 2.3))] {
+    // A clip from the very start has the shortest lead-in: the encoder's own priming.
+    for (name, cut) in [
+      ("landscape", cut), ("landscape", range(0, 1)), ("voice-low-bitrate", range(0.7, 2.3)),
+      ("voice-low-bitrate", range(0, 1)),
+    ] {
       let asset = fixture(name)
       let source = try await asset.loadTracks(withMediaType: .audio)[0]
       let composition = AVMutableComposition()
@@ -226,7 +230,7 @@ enum MediaCopyTests {
       print(
         "Swift audio extraction: \(name) copied, \(cut.duration.seconds) s became \(duration) s")
     }
-    passed("Swift audio extraction: AAC packets keep their timing")
+    passed("Swift audio extraction: AAC copies keep their timing or are refused")
   }
 
   private static func frameRoutes(_ job: MediaJob) async throws {
